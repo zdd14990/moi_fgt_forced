@@ -186,9 +186,15 @@ c     find the cutoff level
 c
       if (boxsize(nlevels).gt.dcutoff) npwlevel=nlevels+1
       if (boxsize(0) .le. dcutoff) npwlevel=0
-      if (npwlevel.le.1 .and.iperiod.eq.1) then
-         npwlevel=0
-         call prinf("npwlevel=1,but artificially set to 0*",i,0)
+      if (iperiod.eq.1) then
+         if (nlevels.eq.0) then
+            if (dcutoff.gt.0.125d0*boxsize(0)) npwlevel=0
+         elseif (npwlevel.le.1) then
+            npwlevel=0
+            if (ifprint.ge.1) then
+               call prinf("npwlevel=1,but artificially set to 0*",i,0)
+            endif
+         endif
       endif
       if(ifprint.eq.1) call prinf(' npwlevel =*',npwlevel,1)
       if(ifprint.eq.1) call prinf(' nlevels =*',nlevels,1)
@@ -521,6 +527,8 @@ c     for refinement and coarsening
       integer isgn(ndim,2**ndim)
       integer, allocatable :: nboxid(:)
       integer, allocatable :: ifdelete(:)
+      complex *16, allocatable :: pwchild(:),pwref(:,:),pwtmp(:,:)
+      integer nrefpw,caprefpw,ier_pw,nwork0,ier_alloc,iflocref
       
 c     1d direct evaluation tables
       real *8, allocatable :: tab_loc(:,:,:,:)
@@ -574,7 +582,8 @@ c     get planewave nodes and weights
       npwlevel0=npwlevel
       delta0=delta
       allocate(ws(max(200,2*npw+8)),ts(max(200,2*npw+8)))
-      if ((npwlevel.le.1).and.(iperiod.eq.1)) then
+      if ((npwlevel.le.1).and.(npwlevel.le.nlevels)
+     1    .and.(iperiod.eq.1)) then
 c     Method: in this case, the periodic Green's function admits an efficient
 c     seprable Fourier series expansion, which is used in the entire computational
 c     box. 1. compute planewave expansion coefficients for each leaf box; 2. merge
@@ -702,44 +711,32 @@ c     at or above npwlevel
 c     compute the tables converting Legendre polynomial expansion to potential
 c     values, used in direct evaluation
 
-      if (ifnewtree.eq.1) then
-         lev_active=0
-         lev_minleaf=nlevels
-         do ilev=0,nlevels
-            if (itree(2*ilev+1).le.itree(2*ilev+2)) then
-               lev_active=ilev
-               do ibox=itree(2*ilev+1),itree(2*ilev+2)
-                  if (itree(iptr(4)+ibox-1).eq.0) then
-                     lev_minleaf=min(lev_minleaf,ilev)
-                     exit
-                  endif
-               enddo
-            endif
-         enddo
-         if (nlevels-lev_active.le.2) then
-            mrefinelev=3
-         else
-            mrefinelev=min(6,max(3,
-     1          min(nlevels-lev_minleaf,nlevels-lev_active+1)))
-         endif
-      else
-         mrefinelev=0
-      endif
-      
+c     compute minimal initial direct-evaluation tables (|l_t - l_s| <= 1);
+c     skip completely in the root-box Fourier / pure-PW regime (nl1 == 0).
+      mrefinelev=0
       nloctab=2**(mrefinelev+1)*(mrefinelev+3)
+      if (.not.(npwlevel.eq.0.and.iperiod.eq.0)) then
+         allocate(tab_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     1       tabx_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     2       tabxx_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     3       ind_loc(2,norder+1,-nloctab:nloctab,0:nlevels),
+     4       stat=ier_alloc)
+         if (ier_alloc.ne.0) then
+            ifnewtree=-2
+            return
+         endif
+         nnodes=50
+         do ilev = 0,nlevels
+            call mk_loctab_all(eps,ipoly,norder,nnodes,delta,
+     1          boxsize(ilev),mrefinelev,nloctab,
+     2          tab_loc(1,1,-nloctab,ilev),
+     3          tabx_loc(1,1,-nloctab,ilev),
+     4          tabxx_loc(1,1,-nloctab,ilev),
+     5          ind_loc(1,1,-nloctab,ilev))
+         enddo
+      endif
 
-      allocate(  tab_loc(norder,norder,-nloctab:nloctab,0:nlevels))
-      allocate( tabx_loc(norder,norder,-nloctab:nloctab,0:nlevels))
-      allocate(tabxx_loc(norder,norder,-nloctab:nloctab,0:nlevels))
-      allocate(ind_loc(2,norder+1,-nloctab:nloctab,0:nlevels))
-      nnodes=50
-      do ilev = 0,nlevels
-         call mk_loctab_all(eps,ipoly,norder,nnodes,delta,boxsize(ilev),
-     1       mrefinelev,nloctab,tab_loc(1,1,-nloctab,ilev),
-     2       tabx_loc(1,1,-nloctab,ilev),tabxx_loc(1,1,-nloctab,ilev),
-     3       ind_loc(1,1,-nloctab,ilev))
-      enddo
-
+      nexp=0
 c     direct evaluation if the cutoff level is >= the maximum level 
       if (npwlevel .ge. nlevels .and. npwlevel.gt.0) goto 1800
 
@@ -751,7 +748,11 @@ c     compute translation matrices for PW expansions
 c     compute the tables converting Legendre polynomial expansion
 c     to planewave expansion
       nnodes = 100
-      allocate(tab_poly2pw(norder,npw,0:nlevels))
+      allocate(tab_poly2pw(norder,npw,0:nlevels),stat=ier_alloc)
+      if (ier_alloc.ne.0) then
+         ifnewtree=-2
+         return
+      endif
 
       do ilev=nlevstart,nlevels
          call mk_poly2pw_tables(norder,ipoly,npw,nnodes,ws,ts,delta0,
@@ -1066,7 +1067,18 @@ cccc       jbox is the source box
              jbox = list1(j,ibox)
              jlev = itree(iptr(2)+jbox-1)
              bs = boxsize(jlev)
-             if (iperiod.eq.1.and.jlev.eq.1) then
+             if (iperiod.eq.1.and.jlev.eq.0) then
+                call gnd_pghloc_per0(ndim,nd,norder,
+     1              fvals(1,1,jbox),ifpgh,pot(1,1,ibox),
+     2              grad(1,1,1,ibox),hess(1,1,1,ibox),nloctab,
+     3              tab_loc(1,1,-nloctab,ilev),
+     4              tabx_loc(1,1,-nloctab,ilev),
+     5              tabxx_loc(1,1,-nloctab,ilev),
+     6              ind_loc(1,1,-nloctab,ilev),
+     7              centers(1,ibox),centers(1,jbox),bs,bs0,
+     8              mrefinelev,1,nwork0)
+                moiwork(6)=moiwork(6)+nwork0
+             elseif (iperiod.eq.1.and.jlev.eq.1) then
                 iperiodtmp=0
                 call gnd_find_loctab_ind(ndim,iperiodtmp,
      1              centers(1,ibox),centers(1,jbox),bs,bs0,
@@ -1345,7 +1357,7 @@ C$    time1=omp_get_wtime()
 c     compute the L_{iptype} norm of the pot by going throught each leaf box
       call treedata_lpnorm(ndim,iptype,ipoly,nd,nlevels,itree,
      1    iptr,boxsize,norder,npbox,pot,rnorm,nleaf)
-      call prin2('lp norm of the potential=*',rnorm,1)
+      if(ifprint.ge.1) call prin2('lp norm of the potential=*',rnorm,1)
       
       rsc = rsc*rnorm
 c     scaled desired precision for error
@@ -1356,7 +1368,8 @@ c     scaled desired precision for error
       audit(2)=reps
       
       nboxes0 = itree(2*nlevels+2)
-      call prinf('before refinement, nboxes0=*',nboxes0,1)
+      if(ifprint.ge.1) call prinf('before refinement, nboxes0=*',
+     1    nboxes0,1)
 
 
       do ibox=1,nboxes
@@ -1433,14 +1446,48 @@ C$OMP END PARALLEL DO
 
       nrefine=0
       maxrefinelev=0
+      lev_minleaf=nlevels
+      iflocref=0
       do ilev = 0,nlevels-1
          do ibox = itree(2*ilev+1),itree(2*ilev+2)
-            if (ifrefine(ibox).eq.1) nrefine=nrefine+1
+            if (ifrefine(ibox).eq.1) then
+               nrefine=nrefine+1
+               lev_minleaf=min(lev_minleaf,ilev)
+               if (nlist1(ibox).gt.0) iflocref=1
+            endif
             if (imaxrefinelev(ibox).gt. maxrefinelev)
      1          maxrefinelev=imaxrefinelev(ibox)
 c     add irefaddr(2,ibox) for openmp refinement!
          enddo
       enddo
+
+      if (nrefine.gt.0) then
+         mrefinelev=min(6,max(3,nlevels-lev_minleaf))
+         if (iflocref.eq.1) then
+            if (allocated(tab_loc)) then
+               deallocate(tab_loc,tabx_loc,tabxx_loc,ind_loc)
+            endif
+            nloctab=2**(mrefinelev+1)*(mrefinelev+3)
+            allocate(tab_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     1          tabx_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     2          tabxx_loc(norder,norder,-nloctab:nloctab,0:nlevels),
+     3          ind_loc(2,norder+1,-nloctab:nloctab,0:nlevels),
+     4          stat=ier_alloc)
+            if (ier_alloc.ne.0) then
+               ifnewtree=-2
+               return
+            endif
+            nnodes=50
+            do ilev = 0,nlevels
+               call mk_loctab_all(eps,ipoly,norder,nnodes,delta,
+     1             boxsize(ilev),mrefinelev,nloctab,
+     2             tab_loc(1,1,-nloctab,ilev),
+     3             tabx_loc(1,1,-nloctab,ilev),
+     4             tabxx_loc(1,1,-nloctab,ilev),
+     5             ind_loc(1,1,-nloctab,ilev))
+            enddo
+         endif
+      endif
 
       nmaxrefine=0
       do ilev = 0,nlevels-1
@@ -1450,9 +1497,9 @@ c     add irefaddr(2,ibox) for openmp refinement!
          enddo
       enddo
       
-      call prinf('nrefine=*',nrefine,1)
-      call prinf('nmaxrefine=*',nmaxrefine,1)
-      call prinf('maxrefinelev=*',maxrefinelev,1)
+      if(ifprint.ge.1) call prinf('nrefine=*',nrefine,1)
+      if(ifprint.ge.1) call prinf('nmaxrefine=*',nmaxrefine,1)
+      if(ifprint.ge.1) call prinf('maxrefinelev=*',maxrefinelev,1)
 
 cccc      call prinf('ifrefine=*',ifrefine,nboxes)
       do i=1,nboxes
@@ -1464,6 +1511,16 @@ cccc            print *, i, imaxrefinelev(i)
       do i=0,nlevels
          nblock(i)=0
       enddo
+
+      nrefpw=0
+      caprefpw=0
+      if (nexp.gt.0) then
+         allocate(pwchild(nexp*nd),stat=ier_pw)
+         if (ier_pw.ne.0) then
+            ifnewtree=-2
+            return
+         endif
+      endif
 
 c     recalculate pot, grad, hessian if necessary
       nnewboxes=0
@@ -1533,11 +1590,16 @@ c              evaluate plane wave expansion
                if (ifpwexp(jbox).eq.1) then
                   call gnd_find_msshift_ind(ndim,centers(1,jbox),
      1                centers(1,ibox),k)
-                  call gnd_shiftpw_loc(nd,nexp,rmlexp(iaddr(2,ibox)),
-     1                rmlexp(iaddr(2,jbox)),
-     2                wpwmsshift(1,k,nlevels-ilev))
+                  if (ibox.le.nboxes0) then
+                     call gnd_shiftpw_loc(nd,nexp,rmlexp(iaddr(2,ibox)),
+     1                   pwchild,wpwmsshift(1,k,nlevels-ilev))
+                  else
+                     call gnd_shiftpw_loc(nd,nexp,
+     1                   pwref(1,iaddr(2,ibox)),
+     2                   pwchild,wpwmsshift(1,k,nlevels-ilev))
+                  endif
                   call gnd_pw2pgh(ndim,nd,norder,npw,
-     1                rmlexp(iaddr(2,jbox)),tab_pw2pot(1,1,jlev),
+     1                pwchild,tab_pw2pot(1,1,jlev),
      2                tab_pw2der(1,1,jlev),tab_pw2dxx(1,1,jlev),
      3                ifpgh,pot(1,1,jbox),grad(1,1,1,jbox),
      4                hess(1,1,1,jbox))
@@ -1551,16 +1613,28 @@ c              w.r.t source and target boxes
                   kbox = list1(k,jbox)
                   klev = itree(iptr(2)+kbox-1)
                   bs = boxsize(klev)
-                  call gnd_find_loctab_ind(ndim,iperiod,
-     1                centers(1,jbox),centers(1,kbox),
-     2                bs,bs0,mrefinelev,ixyz)
-                  call gnd_tens_prod_to_pghloc(ndim,nd,norder,
-     1                fvals(1,1,kbox),ifpgh,pot(1,1,jbox),
-     2                grad(1,1,1,jbox),hess(1,1,1,jbox),
-     3                nloctab,tab_loc(1,1,-nloctab,jlev),
-     4                tabx_loc(1,1,-nloctab,jlev),
-     5                tabxx_loc(1,1,-nloctab,jlev),
-     6                ind_loc(1,1,-nloctab,jlev),ixyz)
+                  if (iperiod.eq.1.and.klev.eq.0) then
+                     call gnd_pghloc_per0(ndim,nd,norder,
+     1                   fvals(1,1,kbox),ifpgh,pot(1,1,jbox),
+     2                   grad(1,1,1,jbox),hess(1,1,1,jbox),nloctab,
+     3                   tab_loc(1,1,-nloctab,jlev),
+     4                   tabx_loc(1,1,-nloctab,jlev),
+     5                   tabxx_loc(1,1,-nloctab,jlev),
+     6                   ind_loc(1,1,-nloctab,jlev),
+     7                   centers(1,jbox),centers(1,kbox),bs,bs0,
+     8                   mrefinelev,0,nwork0)
+                  else
+                     call gnd_find_loctab_ind(ndim,iperiod,
+     1                   centers(1,jbox),centers(1,kbox),
+     2                   bs,bs0,mrefinelev,ixyz)
+                     call gnd_tens_prod_to_pghloc(ndim,nd,norder,
+     1                   fvals(1,1,kbox),ifpgh,pot(1,1,jbox),
+     2                   grad(1,1,1,jbox),hess(1,1,1,jbox),
+     3                   nloctab,tab_loc(1,1,-nloctab,jlev),
+     4                   tabx_loc(1,1,-nloctab,jlev),
+     5                   tabxx_loc(1,1,-nloctab,jlev),
+     6                   ind_loc(1,1,-nloctab,jlev),ixyz)
+                  endif
                enddo
                
                call ortho_trans_nd(ndim,nd,0,norder,pot(1,1,jbox),
@@ -1584,8 +1658,39 @@ cccc               print *, 'erra=',erra, ibox, jbox
      1                erra.le.4.0d0*(2.0d0**norder)*reps) then
                      ifrefine(jbox)=0
                   endif
-                  if (k.ge.mrefinelev) ifrefine(jbox)=0
+                  if (ifrefine(jbox).eq.1.and.k.ge.mrefinelev) then
+                     if (.not.ifclamp) then
+                        ifnewtree=-2
+                        return
+                     endif
+                     ifrefine(jbox)=0
+                  endif
                   if (ifclamp.and.jlev.ge.nlevels) ifrefine(jbox)=0
+               endif
+               if (ifrefine(jbox).eq.1.and.jlev.lt.nlevels
+     1             .and.itarget(jbox).ne.0.and.ifpwexp(jbox).eq.1) then
+                  if (nrefpw.ge.caprefpw) then
+                     if (caprefpw.eq.0) then
+                        caprefpw=64
+                        allocate(pwref(nexp*nd,caprefpw),stat=ier_pw)
+                        if (ier_pw.ne.0) then
+                           ifnewtree=-2
+                           return
+                        endif
+                     else
+                        allocate(pwtmp(nexp*nd,2*caprefpw),stat=ier_pw)
+                        if (ier_pw.ne.0) then
+                           ifnewtree=-2
+                           return
+                        endif
+                        pwtmp(:,1:caprefpw)=pwref(:,1:caprefpw)
+                        call move_alloc(pwtmp,pwref)
+                        caprefpw=2*caprefpw
+                     endif
+                  endif
+                  nrefpw=nrefpw+1
+                  iaddr(2,jbox)=nrefpw
+                  pwref(:,nrefpw)=pwchild
                endif
                   
             enddo
@@ -1627,7 +1732,8 @@ c     call tree_reorg
 C$    time2=omp_get_wtime()  
       timeinfo(9) = timeinfo(9)+time2-time1
 
-      call prinf('laddr=*', itree(iptr(1)),2*(nlevels+1))
+      if(ifprint.ge.1) call prinf('laddr=*',itree(iptr(1)),
+     1    2*(nlevels+1))
       if (nlevels.lt.2.and.nnewboxes.eq.0) goto 5000
       
       
@@ -1690,9 +1796,9 @@ C$    time1=omp_get_wtime()
       nboxes0=itree(2*nlevels+2)
       call computecoll(ndim,nlevels,nboxes0,itree(iptr(1)),
      1    boxsize,centers,itree(iptr(3)),itree(iptr(4)),
-     2    itree(iptr(5)),iperiod,itree(iptr(6)),itree(iptr(7)))
+     2    itree(iptr(5)),iperiod0,itree(iptr(6)),itree(iptr(7)))
 
-      call vol_tree_fix_lr_interp(ndim,nd,ipoly,iperiod,norder,npbox,
+      call vol_tree_fix_lr_interp(ndim,nd,ipoly,iperiod0,norder,npbox,
      1    ifpgh,pot,coefsp,grad,hess,
      2    nboxes,nlevels,centers,boxsize,nboxes0,nlevels,
      3    itree(iptr(1)),itree(iptr(2)),itree(iptr(3)),itree(iptr(4)),
@@ -2065,10 +2171,10 @@ c          reuse the memory for the local PW expansion below the cutoff level
         enddo
       enddo
 c     
-c     for possible refinement
+c     refined-box local PW expansions are pooled on demand in step 8
       do jbox=laddr(2,nlevels)+1,nboxes
-         iaddr(2,jbox) = istart
-         istart = istart+nn
+         iaddr(1,jbox) = 0
+         iaddr(2,jbox) = 0
       enddo
       
       lmptot = istart

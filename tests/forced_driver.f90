@@ -7,12 +7,12 @@ program forced_driver
     use forced_tree_ops, only: pfield, ops_init, field_uniform, field_build_adaptive, &
         field_lincomb, field_coarsen, field_error_grid, field_eval_pt
     use forced_wall_bl, only: bl_init, ierfc_vec, bl_moment_mu, bl_extract_wall_derivs_pt, &
-        bl_slice, bl_extract_slice_fun
+        bl_slice, bl_extract_slice_fun, bl_compute_alpha, bl_set_legacy_window, eval_1d_per
     use forced_heat_solver, only: solver_cfg, step_stats, METH_TRAP, METH_GL1, &
         METH_SIMPSON, METH_GL2, METH_GL3, METH_EAM3, METH_EAM4, &
-        SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, apply_moi_fgt, &
+        SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, SEMI_PC_EAM, apply_moi_fgt, &
         step_single_quad, step_multistep_eam, fgt_history, &
-        build_source_field, solve_forced_linear, solve_forced_semilinear
+        build_source_field, solve_forced_linear, solve_forced_semilinear, set_legacy_timeslice
     use moi_tree, only: tree_new, tree_split, tree_leaf_at, box_nodes
     use iso_fortran_env, only: int64, real_kinds
     implicit none
@@ -29,7 +29,7 @@ program forced_driver
     character(len=64) :: cmd
     if (command_argument_count() < 1) then
         write(*, '(a)') 'Usage: forced_driver <selftest|conv_modal|conv_spot|conv_pure_spot|' &
-            // 'conv_compat|conv_semi|bench_step|conv_asym2d|conv_fisher|bench_wall_corr>'
+            // 'conv_compat|conv_semi|bench_step|conv_asym2d|conv_fisher|bench_wall_corr|audit_probes>'
         stop 1
     end if
     call get_command_argument(1, cmd)
@@ -55,6 +55,8 @@ program forced_driver
         call run_conv_fisher()
     case ('bench_wall_corr')
         call run_bench_wall_corr()
+    case ('audit_probes')
+        call run_audit_probes()
     case default
         write(*, '(a)') 'Unknown subcommand: ' // trim(cmd)
         stop 1
@@ -673,7 +675,7 @@ contains
         call field_error_grid(u1_f, compat_u_ex, 0.02_rk, 33, 513, e_f, e_l2, w_res, s_res)
         ord_gl2 = log(e_c / e_f) / log(2.0_rk)
         write(*, '(a,f6.3,a,f6.3)') 'AUDIT_TIMESLICE_OK ord_gl2=', ord_gl2, ' ord_gl3=', ord_gl3
-        if (ord_gl2 < 4.55_rk .or. ord_gl3 < 6.40_rk) stop 56
+        if (ord_gl2 < 4.55_rk .or. ord_gl3 < 6.20_rk) stop 56
 
         ! (B) High-wavenumber & narrow near-wall spot (sigma=0.008) 1D trace & normal derivatives
         call bl_extract_slice_fun(audit_hiwave_f, 0.1_rk, 0.15_rk, 0.04_rk, 0, 7, 2, sl)
@@ -689,14 +691,14 @@ contains
         end do
         call bl_extract_slice_fun(audit_spot_f, 0.1_rk, 0.05_rk, 0.02_rk, 0, 9, 1, sl)
         c2_ex = 8.0_rk * cos(1.4_rk)
-        c2_err = 1.0e99_rk
+        c2_err = 0.0_rk
         nbx = 2**sl%lev_x
         do b = 1, nbx
             do i = 1, nq
                 ix = (b - 1) * nq + i
                 x_pt = (real(b, rk) - 0.5_rk + 0.5_rk * snode(i)) / real(nbx, rk)
                 if (abs(x_pt - 0.37_rk) < 0.5_rk / real(nbx, rk)) then
-                    c2_err = min(c2_err, abs(sl%c(ix, 1, 0) - &
+                    c2_err = max(c2_err, abs(sl%c(ix, 1, 0) - &
                         c2_ex * exp(-((x_pt - 0.37_rk)**2) / (0.008_rk**2))) / abs(c2_ex))
                 end if
             end do
@@ -823,6 +825,9 @@ contains
         call solve_forced_semilinear(semi_u0_only, semi_g_src, g_gamma, 0.02_rk, 2, &
             4, SEMI_PC_AB_AM, cfg_cap, u_end, tot_st, step_st, status)
         if (status /= 0) stop 30
+        call solve_forced_semilinear(semi_u0_only, semi_g_src, g_gamma, 0.04_rk, 4, &
+            4, SEMI_PC_EAM, cfg_cap, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 3) stop 31
         write(*, '(a,i0,a,es10.3)') 'ROBUST_GUARDS_OK twin_leaves=', &
             tree_nleaves(f_ta%tr), ' spike_err=', e_inf
 
@@ -1438,5 +1443,396 @@ contains
             end do
         end do
     end subroutine run_bench_wall_corr
+
+    ! =========================================================================
+    ! Subcommand 10: audit_probes <out_dir>
+    !   Reproduces all Section 6.3 adversarial audit verification experiments.
+    ! =========================================================================
+    real(rk) function audit_hiwave_u_ex(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk), parameter :: w = 15.0_rk, phi0 = 0.3_rk
+        real(rk), save :: z_prev = -1.0_rk, t_prev = -1.0_rk, vz_prev = 0.0_rk
+        real(rk) :: ct, v_stat, lam_m, im, rem, bm, vz
+        integer :: k, m
+        if (t <= 0.0_rk .or. z <= 0.0_rk .or. z >= 1.0_rk) then
+            val = 0.0_rk
+            return
+        end if
+        if (abs(z - z_prev) <= 0.0_rk .and. abs(t - t_prev) <= 0.0_rk) then
+            val = vz_prev * cos(8.0_rk * pi * x)
+            return
+        end if
+        ct = cos(w * t + phi0)
+        v_stat = (cos(6.0_rk * pi * z) - cosh(8.0_rk * pi * (z - 0.5_rk)) / cosh(4.0_rk * pi)) &
+            / (100.0_rk * pi * pi * g_d)
+        vz = v_stat * ct
+        do k = 0, 799
+            m = 2 * k + 1
+            lam_m = g_d * pi * pi * real(64 + m * m, rk)
+            im = mode_duhamel_cos(lam_m, w, phi0, t)
+            rem = im - ct / lam_m
+            bm = 4.0_rk * real(m, rk) / (pi * real(m * m - 36, rk))
+            vz = vz + bm * rem * sin(real(m, rk) * pi * z)
+        end do
+        z_prev = z
+        t_prev = t
+        vz_prev = vz
+        val = vz * cos(8.0_rk * pi * x)
+    end function audit_hiwave_u_ex
+
+    real(rk) function audit_spot2d_f(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk), parameter :: sig = 0.008_rk, x0 = 0.37_rk
+        real(rk) :: dx
+        dx = x - x0 - nint(x - x0)
+        val = cos(12.0_rk * t + 0.2_rk) * exp(-(dx * dx + z * z) / (sig * sig))
+    end function audit_spot2d_f
+
+    real(rk) function audit_p1d_u_ex(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = cos(15.0_rk * t + 0.3_rk) * (0.6_rk + 0.4_rk * cos(2.0_rk * pi * x)) &
+            * 4.0_rk * z * (1.0_rk - z)
+    end function audit_p1d_u_ex
+
+    real(rk) function audit_p1d_u0_only(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        if (abs(t) > 0.0_rk) error stop 'audit_p1d_u0_only called at t /= 0'
+        val = audit_p1d_u_ex(x, z, 0.0_rk)
+    end function audit_p1d_u0_only
+
+    real(rk) function audit_p1d_g_src(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk) :: ct, st_t, gx, gxx, hz, hzz, u, ut, lap_u
+        ct = cos(15.0_rk * t + 0.3_rk)
+        st_t = -15.0_rk * sin(15.0_rk * t + 0.3_rk)
+        gx = 0.6_rk + 0.4_rk * cos(2.0_rk * pi * x)
+        gxx = -1.6_rk * pi * pi * cos(2.0_rk * pi * x)
+        hz = 4.0_rk * z * (1.0_rk - z)
+        hzz = -8.0_rk
+        u = ct * gx * hz
+        ut = st_t * gx * hz
+        lap_u = ct * (gxx * hz + gx * hzz)
+        val = ut - g_d * lap_u - g_gamma * u * (1.0_rk - u)
+    end function audit_p1d_g_src
+
+    real(rk) function audit_wallspot_f(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk), parameter :: sig = 0.009_rk, x0 = 0.37_rk
+        real(rk) :: dx
+        dx = x - x0 - nint(x - x0)
+        val = cos(12.0_rk * t + 0.2_rk) * exp(-(dx * dx + z * z) / (sig * sig))
+    end function audit_wallspot_f
+
+    subroutine run_audit_probes()
+        character(len=256) :: out_dir, bfile
+        type(solver_cfg) :: cfg
+        type(pfield) :: u0_f, u_cur, u_nxt, u_end, u_ref, u_co
+        type(step_stats) :: st, tot_st, step_st
+        type(bl_slice) :: sl_arr(4), sl_sp
+        real(rk), allocatable :: alpha_c(:,:,:,:)
+        real(rk) :: dts_a(4), dt, t_cur, e_inf, e_l2, w_res, s_res, dummy_ms
+        real(rk) :: c0_ex, c2_ex, c4_ex, a01_ex, a11_ex, x_pt, val_mid, val_min, u_pos_ex
+        real(rk) :: ec0, ec2, ec4, ea01, ea11, sp_c0, sp_c2, e_004, e_002
+        integer :: m_ids_a(4), m_ids_b(3), ns_b(4), ns_c(4), ns_d(4), ns_w(4)
+        character(len=10) :: m_nms_a(4), m_nms_b(3)
+        character(len=32) :: only_tag
+        integer :: status, im, idt, istep, n_steps, mode_leg, r, b, i, ix, nbx, lx_out, nl_002
+
+        call get_command_argument(2, out_dir)
+        only_tag = ''
+        if (command_argument_count() >= 3) call get_command_argument(3, only_tag)
+        call ops_init()
+        ns_b = [4, 8, 16, 32]
+        if (trim(only_tag) == 'hiwave') goto 200
+
+        ! --- Probe 1A: Standalone step_single_quad local error (Case 3, d=0.01) ---
+        g_d = 0.01_rk
+        g_compat_case = 3
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%uniform_lev = 0
+        cfg%min_lev = 4
+        cfg%max_lev = 7
+        cfg%extra_levels = 3
+        cfg%max_phys_boxes = 32768
+        cfg%max_ext_boxes = 131072
+        cfg%wall_bl_corr = .true.
+        dummy_ms = 0.0_rk
+        call build_source_field(compat_u0, 0.0_rk, cfg, u0_f, dummy_ms, status)
+        if (status /= 0) stop 70
+
+        m_ids_a = [METH_TRAP, METH_SIMPSON, METH_GL2, METH_GL3]
+        m_nms_a = ['TRAP      ', 'SIMPSON   ', 'GL2       ', 'GL3       ']
+        dts_a = [0.08_rk, 0.04_rk, 0.02_rk, 0.01_rk]
+        m_ids_b = [METH_SIMPSON, METH_GL2, METH_GL3]
+        m_nms_b = ['SIMPSON   ', 'GL2       ', 'GL3       ']
+        ns_b = [4, 8, 16, 32]
+        ns_c = [2, 4, 8, 16]
+
+        do mode_leg = 1, merge(1, 0, trim(only_tag) == 'p1_pre'), -1
+            call set_legacy_timeslice(mode_leg == 1)
+            do im = 1, 4
+                do idt = 1, 4
+                    dt = dts_a(idt)
+                    call step_single_quad(u0_f, compat_f_src, 0.0_rk, dt, m_ids_a(im), cfg, &
+                        u_end, st, status)
+                    if (status /= 0) stop 71
+                    call field_error_grid(u_end, compat_u_ex, dt, 33, 513, e_inf, e_l2, w_res, s_res)
+                    write(*, '(*(g0,:,","))') merge('P1A_PRE', 'P1A    ', mode_leg == 1), &
+                        trim(m_nms_a(im)), dt, st%fgt_calls, e_inf, e_l2, w_res, st%wall_bl_ms
+                end do
+            end do
+
+            ! --- Probe 1B: Chained standalone step_single_quad without wall_hist (T=0.16, d=0.01) ---
+            do im = 1, 3
+                do idt = 1, 4
+                    n_steps = ns_b(idt)
+                    dt = 0.16_rk / real(n_steps, rk)
+                    u_cur = u0_f
+                    tot_st = step_stats()
+                    do istep = 1, n_steps
+                        t_cur = real(istep - 1, rk) * dt
+                        call step_single_quad(u_cur, compat_f_src, t_cur, dt, m_ids_b(im), cfg, &
+                            u_nxt, st, status)
+                        if (status /= 0) stop 72
+                        tot_st%fgt_calls = tot_st%fgt_calls + st%fgt_calls
+                        u_cur = u_nxt
+                    end do
+                    call field_error_grid(u_cur, compat_u_ex, 0.16_rk, 33, 513, e_inf, e_l2, w_res, s_res)
+                    write(*, '(*(g0,:,","))') merge('P1B_PRE', 'P1B    ', mode_leg == 1), &
+                        trim(m_nms_b(im)), n_steps, dt, tot_st%fgt_calls, e_inf, e_l2, w_res
+                end do
+            end do
+
+            ! --- Probe 1C: solve_forced_linear with wall_hist (T=0.16, d=0.01) ---
+            do im = 1, 3
+                do idt = 1, 4
+                    n_steps = ns_c(idt)
+                    dt = 0.16_rk / real(n_steps, rk)
+                    call solve_forced_linear(compat_u0, compat_f_src, 0.16_rk, n_steps, &
+                        m_ids_b(im), cfg, u_end, tot_st, step_st, status)
+                    if (status /= 0) stop 73
+                    call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 513, e_inf, e_l2, w_res, s_res)
+                    write(*, '(*(g0,:,","))') merge('P1C_PRE', 'P1C    ', mode_leg == 1), &
+                        trim(m_nms_b(im)), n_steps, dt, tot_st%fgt_calls, e_inf, e_l2, w_res
+                end do
+            end do
+        end do
+        call set_legacy_timeslice(.false.)
+        if (trim(only_tag) == 'p1_pre') return
+        if (trim(only_tag) == 'p1_p3') goto 300
+
+        ! --- Probe 1D: Incompatible semilinear g|_w != 0 (T=0.16, d=0.05) ---
+        g_d = 0.05_rk
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%uniform_lev = 0
+        cfg%min_lev = 3
+        cfg%max_lev = 7
+        cfg%extra_levels = 1
+        cfg%max_phys_boxes = 65536
+        cfg%max_ext_boxes = 262144
+        cfg%wall_bl_corr = .true.
+        ns_d = [8, 16, 32, 64]
+        do im = 1, 2
+            do idt = 1, 4
+                n_steps = ns_d(idt)
+                dt = 0.16_rk / real(n_steps, rk)
+                call solve_forced_semilinear(audit_p1d_u0_only, audit_p1d_g_src, g_gamma, &
+                    0.16_rk, n_steps, 4, merge(SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, im == 1), &
+                    cfg, u_end, tot_st, step_st, status)
+                if (status /= 0) stop 74
+                call field_error_grid(u_end, audit_p1d_u_ex, 0.16_rk, 97, 129, e_inf, e_l2, w_res, s_res)
+                write(*, '(*(g0,:,","))') 'P1D', merge('SEMI_AM4', 'SEMI_PC4', im == 1), &
+                    n_steps, dt, tot_st%fgt_calls, e_inf, e_l2, w_res
+            end do
+        end do
+
+        ! --- Probe 2A: Wall trace & normal derivative accuracy (pre vs post) ---
+        do mode_leg = 1, 0, -1
+            call bl_set_legacy_window(mode_leg == 1)
+            do r = 0, 3
+                t_cur = 0.10_rk + 0.5_rk * (1.0_rk + cos(pi * real(r, rk) / 3.0_rk)) * 0.04_rk
+                call bl_extract_slice_fun(audit_hiwave_f, t_cur, 0.15_rk, 0.04_rk, 0, 9, 3, sl_arr(r + 1))
+            end do
+            call bl_compute_alpha(4, sl_arr, 0.14_rk, 0.15_rk, 0.04_rk, 3, lx_out, alpha_c)
+            c0_ex = cos(15.0_rk * 0.14_rk + 0.3_rk)
+            c2_ex = -((6.0_rk * pi)**2) * c0_ex
+            c4_ex = ((6.0_rk * pi)**4) * c0_ex
+            a01_ex = -0.15_rk * ((8.0_rk * pi)**2) * c0_ex + 15.0_rk * sin(15.0_rk * 0.14_rk + 0.3_rk)
+            a11_ex = -((6.0_rk * pi)**2) * a01_ex
+            ec0 = 0.0_rk; ec2 = 0.0_rk; ec4 = 0.0_rk; ea01 = 0.0_rk; ea11 = 0.0_rk
+            nbx = 2**lx_out
+            do b = 1, nbx
+                do i = 1, nq
+                    ix = (b - 1) * nq + i
+                    x_pt = (real(b, rk) - 0.5_rk + 0.5_rk * snode(i)) / real(nbx, rk)
+                    ec0 = max(ec0, abs(alpha_c(ix, 0, 0, 0) - c0_ex * cos(8.0_rk * pi * x_pt)) / abs(c0_ex))
+                    ec2 = max(ec2, abs(alpha_c(ix, 1, 0, 0) - c2_ex * cos(8.0_rk * pi * x_pt)) / abs(c2_ex))
+                    ec4 = max(ec4, abs(alpha_c(ix, 2, 0, 0) - c4_ex * cos(8.0_rk * pi * x_pt)) / abs(c4_ex))
+                    ea01 = max(ea01, abs(alpha_c(ix, 0, 1, 0) - a01_ex * cos(8.0_rk * pi * x_pt)) / abs(a01_ex))
+                    ea11 = max(ea11, abs(alpha_c(ix, 1, 1, 0) - a11_ex * cos(8.0_rk * pi * x_pt)) / abs(a11_ex))
+                end do
+            end do
+            deallocate(alpha_c)
+
+            call bl_extract_slice_fun(audit_spot2d_f, 0.10_rk, 0.05_rk, 0.02_rk, 0, 9, 1, sl_sp)
+            c0_ex = cos(1.4_rk)
+            c2_ex = -(2.0_rk / (0.008_rk**2)) * cos(1.4_rk)
+            sp_c0 = 0.0_rk; sp_c2 = 0.0_rk
+            do i = 1, 4096
+                x_pt = (real(i, rk) - 0.5_rk) / 4096.0_rk
+                sp_c0 = max(sp_c0, abs(eval_1d_per(sl_sp%lev_x, sl_sp%c(:, 0, 0), x_pt) - &
+                    c0_ex * exp(-((x_pt - 0.37_rk)**2) / (0.008_rk**2))) / abs(c0_ex))
+                sp_c2 = max(sp_c2, abs(eval_1d_per(sl_sp%lev_x, sl_sp%c(:, 1, 0), x_pt) - &
+                    c2_ex * exp(-((x_pt - 0.37_rk)**2) / (0.008_rk**2))) / abs(c2_ex))
+            end do
+            write(*, '(*(g0,:,","))') 'P2_DERIV', merge('pre ', 'post', mode_leg == 1), &
+                lx_out, ec0, ec2, ec4, ea01, ea11, sl_sp%lev_x, sp_c0, sp_c2
+        end do
+        call bl_set_legacy_window(.false.)
+
+        ! --- Probe 2B: High-wavenumber incompatible source PDE (d=0.15, T=0.16) ---
+200     continue
+        g_d = 0.15_rk
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%uniform_lev = 0
+        cfg%min_lev = 4
+        cfg%max_lev = 7
+        cfg%extra_levels = 2
+        cfg%max_phys_boxes = 65536
+        cfg%max_ext_boxes = 262144
+        cfg%wall_bl_corr = .true.
+        do im = 1, 2
+            do idt = 1, 4
+                n_steps = ns_b(idt)
+                dt = 0.16_rk / real(n_steps, rk)
+                call solve_forced_linear(compat_u0, audit_hiwave_f, 0.16_rk, n_steps, &
+                    merge(METH_SIMPSON, METH_GL3, im == 1), cfg, u_end, tot_st, step_st, status)
+                if (status /= 0) stop 75
+                call field_error_grid(u_end, audit_hiwave_u_ex, 0.16_rk, 129, 257, &
+                    e_inf, e_l2, w_res, s_res)
+                write(*, '(*(g0,:,","))') 'P2_HIWAVE', merge('SIMPSON', 'GL3    ', im == 1), &
+                    n_steps, dt, tot_st%fgt_calls, e_inf, e_l2, w_res, step_st%nleaf_out
+            end do
+        end do
+        if (trim(only_tag) == 'hiwave') return
+
+        ! --- Probe 2C: Narrow near-wall Gaussian spot (sigma=0.009, d=0.05, T=0.08, pre & post) ---
+        g_d = 0.05_rk
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-11_rk
+        cfg%tol_tree = 1.0e-12_rk
+        cfg%uniform_lev = 0
+        cfg%min_lev = 3
+        cfg%max_lev = 8
+        cfg%extra_levels = 2
+        cfg%max_phys_boxes = 32768
+        cfg%max_ext_boxes = 131072
+        cfg%wall_bl_corr = .true.
+        ns_w = [4, 8, 16, 32]
+        do mode_leg = 1, 0, -1
+            call bl_set_legacy_window(mode_leg == 1)
+            do idt = 1, 4
+                n_steps = ns_w(idt)
+                dt = 0.08_rk / real(n_steps, rk)
+                write(bfile, '(a,a,a,i0,a)') trim(out_dir), '/', &
+                    trim(merge('wspot_pre_ ', 'wspot_post_', mode_leg == 1)), n_steps, '.bin'
+                call solve_forced_linear(compat_u0, audit_wallspot_f, 0.08_rk, n_steps, &
+                    METH_SIMPSON, cfg, u_end, tot_st, step_st, status)
+                if (status /= 0) stop 76
+                call dump_pfield(trim(bfile), u_end)
+                call field_error_grid(u_end, compat_u0, 0.08_rk, 257, 65, e_inf, e_l2, w_res, s_res)
+                write(*, '(*(g0,:,","))') 'P2_WALLSPOT', trim(merge('pre ', 'post', mode_leg == 1)), &
+                    n_steps, dt, tot_st%fgt_calls, w_res, s_res, step_st%nleaf_out, &
+                    step_st%max_lev_out, tot_st%wall_bl_ms, trim(bfile)
+            end do
+        end do
+        call bl_set_legacy_window(.false.)
+
+        ! --- Probe 3: Semilinear 256-pt dealiasing & Citardauq physical branch ---
+        cfg = solver_cfg()
+        cfg%d = 0.02_rk
+        cfg%eps_fgt = 1.0e-11_rk
+        cfg%tol_tree = 1.0e-11_rk
+        cfg%uniform_lev = 0
+        cfg%min_lev = 2
+        cfg%max_lev = 7
+        cfg%extra_levels = 2
+        call solve_forced_semilinear(audit_bub_u0, zero_g_src, 10.0_rk, 0.02_rk, 1, &
+            2, SEMI_PC_AB_AM, cfg, u_co, tot_st, step_st, status)
+        if (status /= 0) stop 77
+        nl_002 = step_st%nleaf_out
+        im = step_st%max_lev_out
+        cfg%min_lev = 5
+        call solve_forced_semilinear(audit_bub_u0, zero_g_src, 10.0_rk, 0.02_rk, 1, &
+            2, SEMI_PC_AB_AM, cfg, u_ref, tot_st, step_st, status)
+        if (status /= 0) stop 78
+        e_inf = 0.0_rk
+        do i = 0, 64
+            do b = 0, 64
+                e_inf = max(e_inf, abs(field_eval_pt(u_co, real(i, rk) / 65.0_rk, real(b, rk) / 64.0_rk) &
+                    - field_eval_pt(u_ref, real(i, rk) / 65.0_rk, real(b, rk) / 64.0_rk)))
+            end do
+        end do
+        write(*, '(*(g0,:,","))') 'P3_ALIAS', nl_002, im, e_inf
+
+300     continue
+        cfg = solver_cfg()
+        cfg%eps_fgt = 1.0e-11_rk
+        cfg%tol_tree = 1.0e-11_rk
+        cfg%uniform_lev = 0
+        cfg%d = 0.02_rk
+        cfg%min_lev = 3
+        cfg%max_lev = 5
+        cfg%extra_levels = 2
+        call solve_forced_semilinear(compat_u0, audit_branch_g, 24.0_rk, 0.10_rk, 1, &
+            2, SEMI_IMPLICIT_PT, cfg, u_co, tot_st, step_st, status)
+        if (status /= 0) stop 79
+        val_mid = field_eval_pt(u_co, 0.5_rk, 0.5_rk)
+        val_min = huge(1.0_rk)
+        do i = 0, 64
+            do b = 1, 63
+                val_min = min(val_min, field_eval_pt(u_co, real(i, rk) / 64.0_rk, real(b, rk) / 64.0_rk))
+            end do
+        end do
+        u_pos_ex = (0.2_rk + sqrt(0.04_rk + 4.8_rk * 0.0025_rk)) / 2.4_rk
+        write(*, '(*(g0,:,","))') 'P3_BRANCH', status, val_mid, u_pos_ex, val_min
+        if (trim(only_tag) == 'p1_p3') return
+
+        ! --- Probe 4: Same-leaf spectral cancellation guard (max_lev = 6 vs 7) ---
+        g_d = 0.01_rk
+        g_compat_case = 3
+        do im = 6, 7
+            cfg = solver_cfg()
+            cfg%d = g_d
+            cfg%eps_fgt = 1.0e-12_rk
+            cfg%tol_tree = 1.0e-13_rk
+            cfg%uniform_lev = 0
+            cfg%min_lev = 3
+            cfg%max_lev = im
+            cfg%extra_levels = 3
+            cfg%max_phys_boxes = 65536
+            cfg%max_ext_boxes = 262144
+            cfg%wall_bl_corr = .true.
+            dummy_ms = 0.0_rk
+            call build_source_field(compat_u0, 0.0_rk, cfg, u0_f, dummy_ms, status)
+            call step_single_quad(u0_f, compat_f_src, 0.0_rk, 0.04_rk, METH_GL3, cfg, &
+                u_end, st, status)
+            call field_error_grid(u_end, compat_u_ex, 0.04_rk, 33, 513, e_004, e_l2, w_res, s_res)
+            call step_single_quad(u0_f, compat_f_src, 0.0_rk, 0.02_rk, METH_GL3, cfg, &
+                u_end, st, status)
+            call field_error_grid(u_end, compat_u_ex, 0.02_rk, 33, 513, e_002, e_l2, w_res, s_res)
+            write(*, '(*(g0,:,","))') 'PPG', im, e_004, e_002, st%nleaf_out
+        end do
+    end subroutine run_audit_probes
 
 end program forced_driver

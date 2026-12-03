@@ -1763,3 +1763,63 @@ c
       
       return
       end subroutine
+c
+c
+c
+      subroutine gnd_pghloc_per0(ndim,nd,norder,fvals,ifpgh,
+     1    pot,grad,hess,nloctab,tab_loc,tabx_loc,tabxx_loc,ind_loc,
+     2    tcenter,scenter,bs,bs0,mrefinelev,iall,nwork)
+c     Evaluate periodic direct local interactions for a level-0 root
+c     source box [0,bs0]^ndim when dcutoff <= bs0/2:
+c       iall=1 (target at level 0): all 3**ndim periodic images m_d in {-1,0,1}
+c       iall=0 (target at level >=1): 2**ndim nearest images along each axis
+      implicit real *8 (a-h,o-z)
+      integer ndim,nd,norder,ifpgh,nloctab,mrefinelev,iall,nwork
+      real *8 fvals(nd,norder**ndim),pot(nd,norder**ndim)
+      real *8 grad(nd,ndim,norder**ndim)
+      real *8 hess(nd,ndim*(ndim+1)/2,norder**ndim)
+      real *8 tab_loc(norder,norder,-nloctab:nloctab)
+      real *8 tabx_loc(norder,norder,-nloctab:nloctab)
+      real *8 tabxx_loc(norder,norder,-nloctab:nloctab)
+      integer ind_loc(2,norder+1,-nloctab:nloctab)
+      real *8 tcenter(ndim),scenter(ndim),bs,bs0
+      real *8 scent(3)
+      integer ixyz(3),m1,m2,m3,lo(3),hi(3),d
+
+      nwork = 0
+      do d = 1,3
+         lo(d) = 0
+         hi(d) = 0
+      enddo
+      do d = 1,ndim
+         if (iall.eq.1) then
+            lo(d) = -1
+            hi(d) = 1
+         else
+            if (scenter(d).gt.tcenter(d)) then
+               lo(d) = -1
+               hi(d) = 0
+            else
+               lo(d) = 0
+               hi(d) = 1
+            endif
+         endif
+      enddo
+
+      do m3 = lo(3),hi(3)
+         if (ndim.ge.3) scent(3) = scenter(3) + m3*bs0
+         do m2 = lo(2),hi(2)
+            if (ndim.ge.2) scent(2) = scenter(2) + m2*bs0
+            do m1 = lo(1),hi(1)
+               scent(1) = scenter(1) + m1*bs0
+               call gnd_find_loctab_ind(ndim,0,tcenter,scent,
+     1             bs,bs0,mrefinelev,ixyz)
+               nwork = nwork + 1
+               call gnd_tens_prod_to_pghloc(ndim,nd,norder,
+     1             fvals,ifpgh,pot,grad,hess,nloctab,
+     2             tab_loc,tabx_loc,tabxx_loc,ind_loc,ixyz)
+            enddo
+         enddo
+      enddo
+      return
+      end subroutine

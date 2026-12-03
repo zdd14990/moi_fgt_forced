@@ -28,9 +28,11 @@ module forced_heat_solver
     integer, parameter, public :: METH_EAM3 = 6      ! 3rd-order Exponential Adams-Moulton
     integer, parameter, public :: METH_EAM4 = 7      ! 4th-order Exponential Adams-Moulton
 
-    ! Semilinear nonlinear treatment selectors for f(u,x,z,t) = gamma*u*(1-u) + g(x,z,t).
+    ! Semilinear nonlinear treatment selectors for f(u,x,z,t) = gamma*u*(1-u) + g(x,z,t)
+    ! (SEMI_PC_EAM treats f(u) as a general forward black-box operator with s-1 FGT calls/step).
     integer, parameter, public :: SEMI_IMPLICIT_PT = 1
     integer, parameter, public :: SEMI_PC_AB_AM = 2
+    integer, parameter, public :: SEMI_PC_EAM = 3
 
     type, public :: solver_cfg
         real(rk) :: d = 0.2_rk
@@ -67,7 +69,9 @@ module forced_heat_solver
     end type fgt_history
 
     public :: build_source_field, apply_moi_fgt, step_single_quad, step_multistep_eam
-    public :: solve_forced_linear, solve_forced_semilinear, accum_stats
+    public :: solve_forced_linear, solve_forced_semilinear, accum_stats, set_legacy_timeslice
+
+    logical, save :: legacy_timeslice = .false.
 
 contains
 
@@ -169,6 +173,62 @@ contains
         call system_clock(t1)
         tree_ms = tree_ms + elapsed_ms(t0, t1, hz)
     end subroutine build_source_field
+
+    subroutine set_legacy_timeslice(flag)
+        logical, intent(in) :: flag
+        legacy_timeslice = flag
+    end subroutine set_legacy_timeslice
+
+    subroutine build_legacy_quad_slices(f_st, tn, dt, cfg, m_bl, lev_hint, has_right, &
+        n_int, c_int, n_sl, use_sl, wall_hist)
+        procedure(space_time_fun) :: f_st
+        real(rk), intent(in) :: tn, dt, c_int(:)
+        type(solver_cfg), intent(in) :: cfg
+        integer, intent(in) :: m_bl, lev_hint, n_int
+        logical, intent(in) :: has_right
+        integer, intent(out) :: n_sl
+        type(bl_slice), intent(out) :: use_sl(m_bl + 1)
+        type(bl_hist), intent(inout), optional :: wall_hist
+
+        type(bl_hist) :: h_loc
+        type(bl_slice) :: sl_tmp
+        real(rk) :: taus(6), tau_q
+        integer :: nt, j
+        logical :: found
+
+        nt = 1
+        taus(1) = tn
+        do j = 1, n_int
+            nt = nt + 1
+            taus(nt) = tn + c_int(j) * dt
+        end do
+        if (has_right) then
+            nt = nt + 1
+            taus(nt) = tn + dt
+        end if
+
+        if (present(wall_hist)) then
+            do j = 1, nt
+                tau_q = taus(j)
+                call bl_hist_find_slice(wall_hist, tau_q, m_bl, lev_hint, found, sl_tmp)
+                if (.not. found) then
+                    call bl_extract_slice_fun(f_st, tau_q, cfg%d, dt, cfg%uniform_lev, &
+                        cfg%max_lev, m_bl, sl_tmp, min_lev_hint=lev_hint)
+                    call bl_hist_insert(wall_hist, sl_tmp)
+                end if
+            end do
+            call collect_valid_slices(wall_hist, tn + dt, m_bl + 1, n_sl, use_sl)
+        else
+            call bl_hist_reset(h_loc)
+            do j = 1, nt
+                tau_q = taus(j)
+                call bl_extract_slice_fun(f_st, tau_q, cfg%d, dt, cfg%uniform_lev, &
+                    cfg%max_lev, m_bl, sl_tmp, min_lev_hint=lev_hint)
+                call bl_hist_insert(h_loc, sl_tmp)
+            end do
+            call collect_valid_slices(h_loc, tn + dt, m_bl + 1, n_sl, use_sl)
+        end if
+    end subroutine build_legacy_quad_slices
 
     subroutine build_lobatto_step_slices(f_st, tn, dt, cfg, m_bl, lev_hint, use_sl, wall_hist)
         procedure(space_time_fun) :: f_st
@@ -447,10 +507,15 @@ contains
             call system_clock(t_bl0)
             call bl_init()
             m_bl = method_bl_mmax(method)
-            n_sl = m_bl + 1
             lev_hint = bl_near_wall_max_lev(u_raw%tr, cfg%d, dt, cfg%min_lev)
-            call build_lobatto_step_slices(f_st, tn, dt, cfg, m_bl, lev_hint, &
-                use_sl(1:n_sl), wall_hist=wall_hist)
+            if (legacy_timeslice) then
+                call build_legacy_quad_slices(f_st, tn, dt, cfg, m_bl, lev_hint, has_right, &
+                    n_int, c_int(1:max(1, n_int)), n_sl, use_sl(1:m_bl + 1), wall_hist=wall_hist)
+            else
+                n_sl = m_bl + 1
+                call build_lobatto_step_slices(f_st, tn, dt, cfg, m_bl, lev_hint, &
+                    use_sl(1:n_sl), wall_hist=wall_hist)
+            end if
 
             call bl_compute_alpha(n_sl, use_sl(1:n_sl), tn + dt, cfg%d, dt, m_bl, &
                 lev_x, alpha_c)
@@ -672,7 +737,8 @@ contains
         if (status /= 0) return
 
         call bl_hist_reset(whist)
-        if (cfg%wall_bl_corr) then
+        if (cfg%wall_bl_corr .and. (.not. legacy_timeslice .or. &
+            method == METH_EAM3 .or. method == METH_EAM4)) then
             call system_clock(t_bl0, hz)
             m_init = method_bl_mmax(method)
             if (method == METH_EAM3 .or. method == METH_EAM4) m_init = 5
@@ -1109,10 +1175,10 @@ contains
         call bl_extrapolate_slice(n_avail, sl_hist, t_target, sl_out)
     end subroutine extrapolate_wall_slice
 
-    ! Single-step 2nd-order trapezoidal (AM2) + pointwise Newton step on [tk, tk + h]
-    ! using 1 FGT call and 0 FMM calls (O(h^3) local error).
+    ! Single-step 2nd-order trapezoidal (AM2) step on [tk, tk + h]
+    ! using 1 FGT call and 0 FMM calls (O(h^3) local error; pointwise Newton or black-box Picard).
     subroutine step_semi_am2_one(u_k, f_k, g_fun, gamma_nl, tk, h, do_coarsen, cfg, &
-        u_np1, f_np1, st, status)
+        u_np1, f_np1, st, status, use_fp)
         type(pfield), intent(in) :: u_k, f_k
         procedure(space_time_fun) :: g_fun
         real(rk), intent(in) :: gamma_nl, tk, h
@@ -1121,14 +1187,19 @@ contains
         type(pfield), intent(out) :: u_np1, f_np1
         type(step_stats), intent(out) :: st
         integer, intent(out) :: status
+        logical, intent(in), optional :: use_fp
 
         integer(int64) :: t_s0, t_s1, t_bl0, t_bl1, hz
-        type(pfield) :: u_comb, w1, g_np1, r_known, r_corr, r_aligned, g_aligned, g_ref, u_raw, f_trial
+        type(pfield) :: u_comb, w1, g_np1, r_known, r_corr, r_aligned, g_aligned, g_ref
+        type(pfield) :: u_raw, u_fp_raw, f_trial
         type(bl_slice) :: sl_k, sl_np1
         real(rk), allocatable :: alpha_c(:,:,:,:)
         integer :: it_bl, lev_x, m_bl
+        logical :: fp_mode
 
         st = step_stats()
+        fp_mode = .false.
+        if (present(use_fp)) fp_mode = use_fp
         call system_clock(t_s0, hz)
         call field_lincomb(2, [1.0_rk, 0.5_rk * h], [u_k, f_k], 0.0_rk, &
             cfg%min_lev, cfg%max_phys_boxes, .false., u_comb, status)
@@ -1145,15 +1216,30 @@ contains
         if (status /= 0) return
 
         if (.not. cfg%wall_bl_corr) then
-            call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_np1], 0.0_rk, &
-                cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
-            if (status /= 0) return
-            call solve_pointwise_reaction(r_known, g_aligned, 0.5_rk * h, gamma_nl, &
-                u_raw, status, cfg=cfg)
-            if (status /= 0) return
-            call field_lincomb(1, [1.0_rk], [u_raw], cfg%tol_tree, cfg%min_lev, &
-                cfg%max_phys_boxes, do_coarsen, u_np1, status)
-            if (status /= 0) return
+            if (fp_mode) then
+                f_trial = f_k
+                do it_bl = 1, 3
+                    call field_lincomb(2, [1.0_rk, 0.5_rk * h], [r_known, f_trial], &
+                        merge(cfg%tol_tree, 0.0_rk, it_bl == 3), cfg%min_lev, &
+                        cfg%max_phys_boxes, (it_bl == 3 .and. do_coarsen), u_raw, status)
+                    if (status /= 0) return
+                    if (it_bl < 3) then
+                        call eval_aligned_reaction(u_raw, g_np1, gamma_nl, cfg, f_trial, status)
+                        if (status /= 0) return
+                    end if
+                end do
+                u_np1 = u_raw
+            else
+                call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_np1], 0.0_rk, &
+                    cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                if (status /= 0) return
+                call solve_pointwise_reaction(r_known, g_aligned, 0.5_rk * h, gamma_nl, &
+                    u_raw, status, cfg=cfg)
+                if (status /= 0) return
+                call field_lincomb(1, [1.0_rk], [u_raw], cfg%tol_tree, cfg%min_lev, &
+                    cfg%max_phys_boxes, do_coarsen, u_np1, status)
+                if (status /= 0) return
+            end if
         else
             m_bl = 2
             call system_clock(t_bl0)
@@ -1168,32 +1254,54 @@ contains
             call system_clock(t_bl1)
             st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
 
+            if (fp_mode) f_trial = f_k
             do it_bl = 1, 3
-                call system_clock(t_bl0)
-                call bl_compute_alpha(2, [sl_np1, sl_k], tk + h, cfg%d, h, m_bl, &
-                    lev_x, alpha_c)
-                call refresh_alpha_k0_from_gfun(g_fun, tk, h, cfg, m_bl, lev_x, alpha_c)
-                call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, h, 2, &
-                    [h, 0.0_rk], [0.5_rk * h, 0.5_rk * h], m_bl, cfg%tol_tree, &
-                    cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
-                    (cfg%uniform_lev == 0), .false., r_corr, status)
-                call system_clock(t_bl1)
-                st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
-                if (status /= 0) return
+                if (fp_mode) then
+                    call field_lincomb(2, [1.0_rk, 0.5_rk * h], [r_known, f_trial], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., u_fp_raw, status)
+                    if (status /= 0) return
+                    call system_clock(t_bl0)
+                    call bl_compute_alpha(2, [sl_np1, sl_k], tk + h, cfg%d, h, m_bl, &
+                        lev_x, alpha_c)
+                    call refresh_alpha_k0_from_gfun(g_fun, tk, h, cfg, m_bl, lev_x, alpha_c)
+                    call bl_apply_to_field(u_fp_raw, lev_x, alpha_c, cfg%d, h, 2, &
+                        [h, 0.0_rk], [0.5_rk * h, 0.5_rk * h], m_bl, cfg%tol_tree, &
+                        cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                        (cfg%uniform_lev == 0), .false., u_raw, status)
+                    call system_clock(t_bl1)
+                    st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                    if (status /= 0) return
+                else
+                    call system_clock(t_bl0)
+                    call bl_compute_alpha(2, [sl_np1, sl_k], tk + h, cfg%d, h, m_bl, &
+                        lev_x, alpha_c)
+                    call refresh_alpha_k0_from_gfun(g_fun, tk, h, cfg, m_bl, lev_x, alpha_c)
+                    call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, h, 2, &
+                        [h, 0.0_rk], [0.5_rk * h, 0.5_rk * h], m_bl, cfg%tol_tree, &
+                        cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                        (cfg%uniform_lev == 0), .false., r_corr, status)
+                    call system_clock(t_bl1)
+                    st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                    if (status /= 0) return
 
-                call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_np1], 0.0_rk, &
-                    cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
-                if (status /= 0) return
-                call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_np1], 0.0_rk, &
-                    cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
-                if (status /= 0) return
-                call solve_pointwise_reaction(r_aligned, g_aligned, 0.5_rk * h, gamma_nl, &
-                    u_raw, status, cfg=cfg, g_aligned_out=g_ref)
-                if (status /= 0) return
-                if (0.5_rk * h * gamma_nl >= 0.95_rk) exit
+                    call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_np1], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
+                    if (status /= 0) return
+                    call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_np1], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                    if (status /= 0) return
+                    call solve_pointwise_reaction(r_aligned, g_aligned, 0.5_rk * h, gamma_nl, &
+                        u_raw, status, cfg=cfg, g_aligned_out=g_ref)
+                    if (status /= 0) return
+                    if (0.5_rk * h * gamma_nl >= 0.95_rk) exit
+                end if
 
                 if (it_bl < 3) then
-                    call eval_aligned_reaction(u_raw, g_ref, gamma_nl, cfg, f_trial, status)
+                    if (fp_mode) then
+                        call eval_aligned_reaction(u_raw, g_np1, gamma_nl, cfg, f_trial, status)
+                    else
+                        call eval_aligned_reaction(u_raw, g_ref, gamma_nl, cfg, f_trial, status)
+                    end if
                     if (status /= 0) return
                     call system_clock(t_bl0)
                     call bl_extract_slice_pfield(f_trial, tk + h, cfg%d, h, &
@@ -1218,10 +1326,10 @@ contains
         st%max_lev_out = tree_max_level(u_np1%tr)
     end subroutine step_semi_am2_one
 
-    ! Single-step 4th-order Richardson-midpoint Simpson + pointwise Newton self-starter
-    ! on [tk, tk + dt] (5 FGT calls, 0 FMM calls, O(dt^5) local truncation error).
+    ! Single-step 4th-order Richardson-midpoint Simpson self-starter on [tk, tk + dt]
+    ! (5 FGT calls, 0 FMM calls, O(dt^5) local truncation error; Newton or black-box Picard).
     subroutine step_semi_rich_simpson(u_k, f_k, g_fun, gamma_nl, tk, dt, cfg, &
-        u_np1, f_np1, st, status)
+        u_np1, f_np1, st, status, use_fp)
         type(pfield), intent(in) :: u_k, f_k
         procedure(space_time_fun) :: g_fun
         real(rk), intent(in) :: gamma_nl, tk, dt
@@ -1229,35 +1337,39 @@ contains
         type(pfield), intent(out) :: u_np1, f_np1
         type(step_stats), intent(out) :: st
         integer, intent(out) :: status
+        logical, intent(in), optional :: use_fp
 
         integer(int64) :: t_s0, t_s1, t_bl0, t_bl1, hz
         type(pfield) :: u_h1, f_h1, u_q1, f_q1, u_q2, f_q2, u_mid_rich, g_mid, f_mid
         type(pfield) :: u_comb, w_left, w_mid, g_np1, r_known, r_corr, r_aligned, g_aligned, g_ref
-        type(pfield) :: u_raw, f_trial
+        type(pfield) :: u_raw, u_fp_raw, f_trial
         type(step_stats) :: st_sub
         type(bl_slice) :: sl_0, sl_q1, sl_mid, sl_1, sl_g1
         real(rk), allocatable :: alpha_c(:,:,:,:)
         real(rk) :: h_half, h_quar
         integer :: it_bl, lev_x, m_bl
+        logical :: fp_mode
 
         st = step_stats()
+        fp_mode = .false.
+        if (present(use_fp)) fp_mode = use_fp
         call system_clock(t_s0, hz)
         h_half = 0.5_rk * dt
         h_quar = 0.25_rk * dt
 
         ! 1) Coarse AM2 step of dt/2 and two fine AM2 steps of dt/4 -> O(dt^4) midpoint u.
         call step_semi_am2_one(u_k, f_k, g_fun, gamma_nl, tk, h_half, .false., cfg, &
-            u_h1, f_h1, st_sub, status)
+            u_h1, f_h1, st_sub, status, use_fp=fp_mode)
         if (status /= 0) return
         call accum_stats(st, st_sub)
 
         call step_semi_am2_one(u_k, f_k, g_fun, gamma_nl, tk, h_quar, .false., cfg, &
-            u_q1, f_q1, st_sub, status)
+            u_q1, f_q1, st_sub, status, use_fp=fp_mode)
         if (status /= 0) return
         call accum_stats(st, st_sub)
 
         call step_semi_am2_one(u_q1, f_q1, g_fun, gamma_nl, tk + h_quar, h_quar, .false., &
-            cfg, u_q2, f_q2, st_sub, status)
+            cfg, u_q2, f_q2, st_sub, status, use_fp=fp_mode)
         if (status /= 0) return
         call accum_stats(st, st_sub)
 
@@ -1271,7 +1383,7 @@ contains
         call eval_aligned_reaction(u_mid_rich, g_mid, gamma_nl, cfg, f_mid, status)
         if (status /= 0) return
 
-        ! 2) Simpson Duhamel rule on [tk, tk + dt] with implicit right endpoint via Newton.
+        ! 2) Simpson Duhamel rule on [tk, tk + dt] with implicit right endpoint.
         call field_lincomb(2, [1.0_rk, dt / 6.0_rk], [u_k, f_k], 0.0_rk, &
             cfg%min_lev, cfg%max_phys_boxes, .false., u_comb, status)
         if (status /= 0) return
@@ -1289,16 +1401,36 @@ contains
             .false., r_known, status)
         if (status /= 0) return
 
+        if (fp_mode) then
+            call field_lincomb(2, [2.0_rk, -1.0_rk], [f_mid, f_k], 0.0_rk, &
+                cfg%min_lev, cfg%max_phys_boxes, .false., f_trial, status)
+            if (status /= 0) return
+        end if
+
         if (.not. cfg%wall_bl_corr) then
-            call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_np1], 0.0_rk, &
-                cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
-            if (status /= 0) return
-            call solve_pointwise_reaction(r_known, g_aligned, dt / 6.0_rk, gamma_nl, &
-                u_raw, status, cfg=cfg)
-            if (status /= 0) return
-            call field_lincomb(1, [1.0_rk], [u_raw], cfg%tol_tree, cfg%min_lev, &
-                cfg%max_phys_boxes, cfg%coarsen_step, u_np1, status)
-            if (status /= 0) return
+            if (fp_mode) then
+                do it_bl = 1, 3
+                    call field_lincomb(2, [1.0_rk, dt / 6.0_rk], [r_known, f_trial], &
+                        merge(cfg%tol_tree, 0.0_rk, it_bl == 3), cfg%min_lev, &
+                        cfg%max_phys_boxes, (it_bl == 3 .and. cfg%coarsen_step), u_raw, status)
+                    if (status /= 0) return
+                    if (it_bl < 3) then
+                        call eval_aligned_reaction(u_raw, g_np1, gamma_nl, cfg, f_trial, status)
+                        if (status /= 0) return
+                    end if
+                end do
+                u_np1 = u_raw
+            else
+                call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_np1], 0.0_rk, &
+                    cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                if (status /= 0) return
+                call solve_pointwise_reaction(r_known, g_aligned, dt / 6.0_rk, gamma_nl, &
+                    u_raw, status, cfg=cfg)
+                if (status /= 0) return
+                call field_lincomb(1, [1.0_rk], [u_raw], cfg%tol_tree, cfg%min_lev, &
+                    cfg%max_phys_boxes, cfg%coarsen_step, u_np1, status)
+                if (status /= 0) return
+            end if
         else
             m_bl = 3
             call system_clock(t_bl0)
@@ -1316,31 +1448,52 @@ contains
             st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
 
             do it_bl = 1, 3
-                call system_clock(t_bl0)
-                call bl_compute_alpha(4, [sl_1, sl_mid, sl_q1, sl_0], tk + dt, cfg%d, dt, &
-                    m_bl, lev_x, alpha_c)
-                call refresh_alpha_k0_from_gfun(g_fun, tk, dt, cfg, m_bl, lev_x, alpha_c)
-                call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, dt, 3, &
-                    [dt, h_half, 0.0_rk], [dt / 6.0_rk, 2.0_rk * dt / 3.0_rk, dt / 6.0_rk], &
-                    m_bl, cfg%tol_tree, cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
-                    (cfg%uniform_lev == 0), .false., r_corr, status)
-                call system_clock(t_bl1)
-                st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
-                if (status /= 0) return
+                if (fp_mode) then
+                    call field_lincomb(2, [1.0_rk, dt / 6.0_rk], [r_known, f_trial], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., u_fp_raw, status)
+                    if (status /= 0) return
+                    call system_clock(t_bl0)
+                    call bl_compute_alpha(4, [sl_1, sl_mid, sl_q1, sl_0], tk + dt, cfg%d, dt, &
+                        m_bl, lev_x, alpha_c)
+                    call refresh_alpha_k0_from_gfun(g_fun, tk, dt, cfg, m_bl, lev_x, alpha_c)
+                    call bl_apply_to_field(u_fp_raw, lev_x, alpha_c, cfg%d, dt, 3, &
+                        [dt, h_half, 0.0_rk], [dt / 6.0_rk, 2.0_rk * dt / 3.0_rk, dt / 6.0_rk], &
+                        m_bl, cfg%tol_tree, cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                        (cfg%uniform_lev == 0), .false., u_raw, status)
+                    call system_clock(t_bl1)
+                    st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                    if (status /= 0) return
+                else
+                    call system_clock(t_bl0)
+                    call bl_compute_alpha(4, [sl_1, sl_mid, sl_q1, sl_0], tk + dt, cfg%d, dt, &
+                        m_bl, lev_x, alpha_c)
+                    call refresh_alpha_k0_from_gfun(g_fun, tk, dt, cfg, m_bl, lev_x, alpha_c)
+                    call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, dt, 3, &
+                        [dt, h_half, 0.0_rk], [dt / 6.0_rk, 2.0_rk * dt / 3.0_rk, dt / 6.0_rk], &
+                        m_bl, cfg%tol_tree, cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                        (cfg%uniform_lev == 0), .false., r_corr, status)
+                    call system_clock(t_bl1)
+                    st%wall_bl_ms = st%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                    if (status /= 0) return
 
-                call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_np1], 0.0_rk, &
-                    cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
-                if (status /= 0) return
-                call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_np1], 0.0_rk, &
-                    cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
-                if (status /= 0) return
-                call solve_pointwise_reaction(r_aligned, g_aligned, dt / 6.0_rk, gamma_nl, &
-                    u_raw, status, cfg=cfg, g_aligned_out=g_ref)
-                if (status /= 0) return
-                if ((dt / 6.0_rk) * gamma_nl >= 0.95_rk) exit
+                    call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_np1], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
+                    if (status /= 0) return
+                    call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_np1], 0.0_rk, &
+                        cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                    if (status /= 0) return
+                    call solve_pointwise_reaction(r_aligned, g_aligned, dt / 6.0_rk, gamma_nl, &
+                        u_raw, status, cfg=cfg, g_aligned_out=g_ref)
+                    if (status /= 0) return
+                    if ((dt / 6.0_rk) * gamma_nl >= 0.95_rk) exit
+                end if
 
                 if (it_bl < 3) then
-                    call eval_aligned_reaction(u_raw, g_ref, gamma_nl, cfg, f_trial, status)
+                    if (fp_mode) then
+                        call eval_aligned_reaction(u_raw, g_np1, gamma_nl, cfg, f_trial, status)
+                    else
+                        call eval_aligned_reaction(u_raw, g_ref, gamma_nl, cfg, f_trial, status)
+                    end if
                     if (status /= 0) return
                     call system_clock(t_bl0)
                     call bl_extract_slice_pfield(f_trial, tk + dt, cfg%d, dt, &
@@ -1368,7 +1521,10 @@ contains
     ! Semilinear reaction-diffusion solver:
     !   u_t = d * Laplace(u) + gamma_nl * u * (1 - u) + g_fun(x, z, t)
     ! Evaluates u0_fun ONLY at t = 0 and genuinely self-starts multistep history using
-    ! AM2 (for order 2) or Richardson-extrapolated Simpson + pointwise Newton (for order 4).
+    ! AM2 (for order 2) or Richardson-extrapolated Simpson (for order 4).
+    ! Supports SEMI_IMPLICIT_PT (pointwise Newton, s-1 FGT/step), SEMI_PC_AB_AM
+    ! (AB-AM predictor-corrector, s+1 FGT/step), and SEMI_PC_EAM (right-endpoint
+    ! Lagrange-extrapolated P(EC)^2E black-box predictor-corrector, s-1 FGT/step).
     subroutine solve_forced_semilinear(u0_fun, g_fun, gamma_nl, t_final, n_steps, &
         order_s, semi_mode, cfg, u_end, total_st, steady_step_st, status)
         procedure(space_time_fun) :: u0_fun, g_fun
@@ -1391,6 +1547,7 @@ contains
         type(step_stats) :: st_k
         integer(int64) :: t_step0, t_step1, t_bl0, t_bl1, hz
         integer :: n_need, n_start, step, i, n_terms, m_bl, lev_x, it_bl
+        logical :: use_fp_start
 
         total_st = step_stats()
         steady_step_st = step_stats()
@@ -1398,7 +1555,8 @@ contains
         if (.not. valid_cfg(cfg)) return
         if (.not. all(ieee_is_finite([gamma_nl, t_final])) .or. t_final <= 0.0_rk) return
         if ((order_s /= 2 .and. order_s /= 4) .or. n_steps < 1) return
-        if (semi_mode /= SEMI_IMPLICIT_PT .and. semi_mode /= SEMI_PC_AB_AM) return
+        if (semi_mode /= SEMI_IMPLICIT_PT .and. semi_mode /= SEMI_PC_AB_AM &
+            .and. semi_mode /= SEMI_PC_EAM) return
 
         b_am = 0.0_rk
         b_ab = 0.0_rk
@@ -1421,8 +1579,9 @@ contains
             w_ab(i + 1) = dt * b_ab(i + 1)
         end do
 
-        n_need = merge(order_s - 1, order_s, semi_mode == SEMI_IMPLICIT_PT)
+        n_need = merge(order_s, order_s - 1, semi_mode == SEMI_PC_AB_AM)
         n_start = min(n_steps, n_need - 1)
+        use_fp_start = (semi_mode == SEMI_PC_EAM)
 
         ! Sample initial condition ONLY at t = 0.0.
         init_ms = 0.0_rk
@@ -1450,10 +1609,10 @@ contains
             tn = real(step - 1, rk) * dt
             if (order_s == 2) then
                 call step_semi_am2_one(u_cur, hist%f_old(1), g_fun, gamma_nl, tn, dt, &
-                    cfg%coarsen_step, cfg, u_nxt, f_k, st_k, status)
+                    cfg%coarsen_step, cfg, u_nxt, f_k, st_k, status, use_fp=use_fp_start)
             else
                 call step_semi_rich_simpson(u_cur, hist%f_old(1), g_fun, gamma_nl, tn, dt, &
-                    cfg, u_nxt, f_k, st_k, status)
+                    cfg, u_nxt, f_k, st_k, status, use_fp=use_fp_start)
             end if
             if (status /= 0) return
             do i = min(4, hist%count + 1), 2, -1
@@ -1480,7 +1639,7 @@ contains
             st_k = step_stats()
             call system_clock(t_step0, hz)
 
-            if (semi_mode == SEMI_IMPLICIT_PT) then
+            if (semi_mode == SEMI_IMPLICIT_PT .or. semi_mode == SEMI_PC_EAM) then
                 call field_lincomb(2, [1.0_rk, dt * b_am(1)], [u_cur, hist%f_old(1)], &
                     0.0_rk, cfg%min_lev, cfg%max_phys_boxes, .false., u_comb, status)
                 if (status /= 0) return
@@ -1508,74 +1667,154 @@ contains
                     cfg%min_lev, cfg%max_phys_boxes, .false., r_known, status)
                 if (status /= 0) return
 
-                if (.not. cfg%wall_bl_corr) then
-                    call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_k], 0.0_rk, &
-                        cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                if (semi_mode == SEMI_PC_EAM) then
+                    ! Right-endpoint Lagrange-extrapolated P(EC)^2E predictor-corrector:
+                    ! s - 1 FGT calls/step (3 for EAM4, 1 for EAM2), 0 Newton / 0 algebraic structure assumptions.
+                    if (order_s == 2) then
+                        if (hist%count >= 2) then
+                            call field_lincomb(2, [2.0_rk, -1.0_rk], &
+                                [hist%f_old(1), hist%f_old(2)], 0.0_rk, cfg%min_lev, &
+                                cfg%max_phys_boxes, .false., f_trial, status)
+                        else
+                            f_trial = hist%f_old(1)
+                            status = 0
+                        end if
+                    else
+                        call field_lincomb(3, [3.0_rk, -3.0_rk, 1.0_rk], &
+                            [hist%f_old(1), hist%f_old(2), hist%f_old(3)], 0.0_rk, &
+                            cfg%min_lev, cfg%max_phys_boxes, .false., f_trial, status)
+                    end if
                     if (status /= 0) return
-                    call solve_pointwise_reaction(r_known, g_aligned, dt * b_am(0), &
-                        gamma_nl, u_pred, status, cfg=cfg)
-                    if (status /= 0) return
-                    call field_lincomb(1, [1.0_rk], [u_pred], cfg%tol_tree, cfg%min_lev, &
-                        cfg%max_phys_boxes, cfg%coarsen_step, u_nxt, status)
-                    if (status /= 0) return
-                else
-                    call system_clock(t_bl0)
-                    call extrapolate_wall_slice(order_s - 1, whist%sl(1:order_s - 1), &
-                        tn + dt, sl_np1)
-                    call bl_extract_slice_pfield(g_k, tn + dt, cfg%d, dt, &
-                        cfg%uniform_lev, cfg%max_lev, 0, sl_g, g_wall_fun=g_fun, &
-                        force_lev_x=sl_np1%lev_x)
-                    sl_np1%c(:, 0, :) = sl_g%c(:, 0, :)
-                    call system_clock(t_bl1)
-                    st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
 
-                    do it_bl = 1, 2
-                        call system_clock(t_bl0)
-                        am_sl(1) = sl_np1
-                        do i = 1, order_s - 1
-                            am_sl(i + 1) = whist%sl(i)
+                    if (.not. cfg%wall_bl_corr) then
+                        do it_bl = 1, 2
+                            call field_lincomb(2, [1.0_rk, dt * b_am(0)], [r_known, f_trial], &
+                                merge(cfg%tol_tree, 0.0_rk, it_bl == 2), cfg%min_lev, &
+                                cfg%max_phys_boxes, (it_bl == 2 .and. cfg%coarsen_step), &
+                                u_nxt, status)
+                            if (status /= 0) return
+                            call eval_aligned_reaction(u_nxt, g_k, gamma_nl, cfg, f_trial, status)
+                            if (status /= 0) return
                         end do
-                        call bl_compute_alpha(order_s, am_sl(1:order_s), tn + dt, cfg%d, &
-                            dt, m_bl, lev_x, alpha_c)
-                        call refresh_alpha_k0_from_gfun(g_fun, tn, dt, cfg, m_bl, lev_x, alpha_c)
-                        call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, dt, order_s, &
-                            s_am(1:order_s), w_am(1:order_s), m_bl, cfg%tol_tree, &
-                            cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
-                            (cfg%uniform_lev == 0), .false., r_corr, status)
+                        f_k = f_trial
+                    else
+                        call system_clock(t_bl0)
+                        call extrapolate_wall_slice(min(whist%count, order_s - 1), &
+                            whist%sl(1:min(whist%count, order_s - 1)), tn + dt, sl_np1)
+                        call bl_extract_slice_pfield(g_k, tn + dt, cfg%d, dt, &
+                            cfg%uniform_lev, cfg%max_lev, 0, sl_g, g_wall_fun=g_fun, &
+                            force_lev_x=sl_np1%lev_x)
+                        sl_np1%c(:, 0, :) = sl_g%c(:, 0, :)
                         call system_clock(t_bl1)
                         st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
-                        if (status /= 0) return
 
-                        call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_k], 0.0_rk, &
-                            cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
-                        if (status /= 0) return
-                        call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_k], 0.0_rk, &
-                            cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
-                        if (status /= 0) return
-                        call solve_pointwise_reaction(r_aligned, g_aligned, dt * b_am(0), &
-                            gamma_nl, u_pred, status, cfg=cfg, g_aligned_out=g_ref)
-                        if (status /= 0) return
-                        if (dt * b_am(0) * gamma_nl >= 0.95_rk) exit
-
-                        if (it_bl == 1) then
-                            call eval_aligned_reaction(u_pred, g_ref, gamma_nl, cfg, &
-                                f_trial, status)
+                        do it_bl = 1, 2
+                            call field_lincomb(2, [1.0_rk, dt * b_am(0)], [r_known, f_trial], &
+                                0.0_rk, cfg%min_lev, cfg%max_phys_boxes, .false., &
+                                u_corr_raw, status)
                             if (status /= 0) return
+
                             call system_clock(t_bl0)
-                            call bl_extract_slice_pfield(f_trial, tn + dt, cfg%d, dt, &
-                                cfg%uniform_lev, cfg%max_lev, m_bl, sl_np1, g_wall_fun=g_fun)
+                            am_sl(1) = sl_np1
+                            do i = 1, order_s - 1
+                                am_sl(i + 1) = whist%sl(i)
+                            end do
+                            call bl_compute_alpha(order_s, am_sl(1:order_s), tn + dt, cfg%d, &
+                                dt, m_bl, lev_x, alpha_c)
+                            call refresh_alpha_k0_from_gfun(g_fun, tn, dt, cfg, m_bl, &
+                                lev_x, alpha_c)
+                            call bl_apply_to_field(u_corr_raw, lev_x, alpha_c, cfg%d, dt, &
+                                order_s, s_am(1:order_s), w_am(1:order_s), m_bl, &
+                                cfg%tol_tree, cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                                (cfg%uniform_lev == 0), (it_bl == 2 .and. cfg%coarsen_step), &
+                                u_nxt, status)
                             call system_clock(t_bl1)
                             st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
-                        end if
-                    end do
+                            if (status /= 0) return
 
-                    call field_lincomb(1, [1.0_rk], [u_pred], cfg%tol_tree, cfg%min_lev, &
-                        cfg%max_phys_boxes, cfg%coarsen_step, u_nxt, status)
+                            call eval_aligned_reaction(u_nxt, g_k, gamma_nl, cfg, f_trial, status)
+                            if (status /= 0) return
+                            if (it_bl == 1) then
+                                call system_clock(t_bl0)
+                                call bl_extract_slice_pfield(f_trial, tn + dt, cfg%d, dt, &
+                                    cfg%uniform_lev, cfg%max_lev, m_bl, sl_np1, g_wall_fun=g_fun)
+                                call system_clock(t_bl1)
+                                st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                            end if
+                        end do
+                        f_k = f_trial
+                    end if
+                else
+                    if (.not. cfg%wall_bl_corr) then
+                        call field_lincomb(2, [0.0_rk, 1.0_rk], [r_known, g_k], 0.0_rk, &
+                            cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                        if (status /= 0) return
+                        call solve_pointwise_reaction(r_known, g_aligned, dt * b_am(0), &
+                            gamma_nl, u_pred, status, cfg=cfg)
+                        if (status /= 0) return
+                        call field_lincomb(1, [1.0_rk], [u_pred], cfg%tol_tree, cfg%min_lev, &
+                            cfg%max_phys_boxes, cfg%coarsen_step, u_nxt, status)
+                        if (status /= 0) return
+                    else
+                        call system_clock(t_bl0)
+                        call extrapolate_wall_slice(order_s - 1, whist%sl(1:order_s - 1), &
+                            tn + dt, sl_np1)
+                        call bl_extract_slice_pfield(g_k, tn + dt, cfg%d, dt, &
+                            cfg%uniform_lev, cfg%max_lev, 0, sl_g, g_wall_fun=g_fun, &
+                            force_lev_x=sl_np1%lev_x)
+                        sl_np1%c(:, 0, :) = sl_g%c(:, 0, :)
+                        call system_clock(t_bl1)
+                        st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+
+                        do it_bl = 1, 2
+                            call system_clock(t_bl0)
+                            am_sl(1) = sl_np1
+                            do i = 1, order_s - 1
+                                am_sl(i + 1) = whist%sl(i)
+                            end do
+                            call bl_compute_alpha(order_s, am_sl(1:order_s), tn + dt, cfg%d, &
+                                dt, m_bl, lev_x, alpha_c)
+                            call refresh_alpha_k0_from_gfun(g_fun, tn, dt, cfg, m_bl, &
+                                lev_x, alpha_c)
+                            call bl_apply_to_field(r_known, lev_x, alpha_c, cfg%d, dt, order_s, &
+                                s_am(1:order_s), w_am(1:order_s), m_bl, cfg%tol_tree, &
+                                cfg%min_lev, cfg%max_lev, cfg%max_phys_boxes, &
+                                (cfg%uniform_lev == 0), .false., r_corr, status)
+                            call system_clock(t_bl1)
+                            st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                            if (status /= 0) return
+
+                            call field_lincomb(2, [1.0_rk, 0.0_rk], [r_corr, g_k], 0.0_rk, &
+                                cfg%min_lev, cfg%max_phys_boxes, .false., r_aligned, status)
+                            if (status /= 0) return
+                            call field_lincomb(2, [0.0_rk, 1.0_rk], [r_corr, g_k], 0.0_rk, &
+                                cfg%min_lev, cfg%max_phys_boxes, .false., g_aligned, status)
+                            if (status /= 0) return
+                            call solve_pointwise_reaction(r_aligned, g_aligned, dt * b_am(0), &
+                                gamma_nl, u_pred, status, cfg=cfg, g_aligned_out=g_ref)
+                            if (status /= 0) return
+                            if (dt * b_am(0) * gamma_nl >= 0.95_rk) exit
+
+                            if (it_bl == 1) then
+                                call eval_aligned_reaction(u_pred, g_ref, gamma_nl, cfg, &
+                                    f_trial, status)
+                                if (status /= 0) return
+                                call system_clock(t_bl0)
+                                call bl_extract_slice_pfield(f_trial, tn + dt, cfg%d, dt, &
+                                    cfg%uniform_lev, cfg%max_lev, m_bl, sl_np1, g_wall_fun=g_fun)
+                                call system_clock(t_bl1)
+                                st_k%wall_bl_ms = st_k%wall_bl_ms + elapsed_ms(t_bl0, t_bl1, hz)
+                            end if
+                        end do
+
+                        call field_lincomb(1, [1.0_rk], [u_pred], cfg%tol_tree, cfg%min_lev, &
+                            cfg%max_phys_boxes, cfg%coarsen_step, u_nxt, status)
+                        if (status /= 0) return
+                    end if
+
+                    call eval_aligned_reaction(u_nxt, g_k, gamma_nl, cfg, f_k, status)
                     if (status /= 0) return
                 end if
-
-                call eval_aligned_reaction(u_nxt, g_k, gamma_nl, cfg, f_k, status)
-                if (status /= 0) return
             else
                 ! AB-s predictor + AM-s corrector reusing propagated W_0 and W_1..W_s.
                 call apply_moi_fgt(u_cur, dt, cfg, w0, st_k, status)

@@ -38,9 +38,10 @@ module forced_wall_bl
     public :: bl_hist_reset, bl_hist_insert, bl_hist_push_fun, bl_hist_push_pfield, bl_hist_find_slice
     public :: bl_extract_slice_fun, bl_extract_slice_pfield, bl_extract_wall_derivs_pt
     public :: bl_near_wall_max_lev, field_balance_prolong, bl_extrapolate_slice
-    public :: bl_compute_alpha, bl_apply_to_field
+    public :: bl_compute_alpha, bl_apply_to_field, bl_set_legacy_window, eval_1d_per
 
     logical, save :: bl_ready = .false.
+    logical, save :: bl_legacy_win = .false.
     real(rk), save :: xi_cz(NCZ), row_d2k(0:BL_M_MAX, NCZ), row_d2k_l1(0:BL_M_MAX)
     real(rk), save :: markov_cz(0:BL_M_MAX), v2c_cz_tail(2, NCZ)
     real(rk), save :: eta_cx(NCX), row_d2x_mid(NCX), row_d2x_l1, v2c_cx_tail(2, NCX)
@@ -338,6 +339,11 @@ contains
         end do
     end subroutine eval_deficit_z8
 
+    subroutine bl_set_legacy_window(flag)
+        logical, intent(in) :: flag
+        bl_legacy_win = flag
+    end subroutine bl_set_legacy_window
+
     pure real(rk) function wrap_x_unit(x) result(xw)
         real(rk), intent(in) :: x
         xw = modulo(x, 1.0_rk)
@@ -381,6 +387,7 @@ contains
         end if
 
         max_use = min(14, max(4, max_lev))
+        if (bl_legacy_win) max_use = min(6, max_use)
         lx_start = 4
         if (present(min_lev_hint)) lx_start = max(4, min(max_use, min_lev_hint))
         zp = min(0.025_rk, 0.4_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk)))
@@ -403,7 +410,7 @@ contains
                     g_scale = max(g_scale, maxval(abs(f_cell(:, il))))
                     c8 = matmul(v2c, f_cell(:, il))
                     max_tail = max(max_tail, abs(c8(nq - 1)) + abs(c8(nq)))
-                    if (lx <= 7) then
+                    if (lx <= 7 .and. .not. bl_legacy_win) then
                         p_interp = matmul(m_probe3, f_cell(:, il))
                         do ip = 1, 3
                             x_pr = cx + 0.5_rk * wx * eta_pr(ip)
@@ -437,6 +444,24 @@ contains
         z_w = merge(0.0_rk, 1.0_rk, w_side == 0)
         c_col(0) = f_st(xj, z_w, tau)
         if (km <= 0) return
+
+        if (bl_legacy_win) then
+            h_cur = min(0.25_rk, max(0.06_rk, 2.5_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk))))
+            fv_hist(1, 1) = c_col(0)
+            do m = 2, NCZ
+                if (w_side == 0) then
+                    zm = 0.5_rk * h_cur * (1.0_rk - xi_cz(m))
+                else
+                    zm = 1.0_rk - 0.5_rk * h_cur * (1.0_rk - xi_cz(m))
+                end if
+                fv_hist(m, 1) = f_st(xj, zm, tau)
+            end do
+            do k = 1, km
+                sc2 = (2.0_rk / h_cur)**(2 * k)
+                c_col(k) = sc2 * dot_product(row_d2k(k, :), fv_hist(:, 1))
+            end do
+            return
+        end if
 
         h_bl = max(1.6_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk)), 2.0e-3_rk)
         h_cur = 0.25_rk
@@ -641,12 +666,17 @@ contains
 
         call bl_init()
         km = min(k_max, BL_M_MAX)
+        ! On discrete piecewise-Chebyshev quadtree fields, cap normal derivative extraction at
+        ! 4th order (k <= 2): by the critical-order bound (k_0' = p - 1 = 3 for p = 4), omitting
+        ! the ill-conditioned 6th normal derivative across leaf seams preserves O(dt^4) L2 accuracy
+        ! while reducing seam-jump amplification by (2/H_pf)^2 * (kappa_{10,6}/kappa_{10,4}) ~ 7e4x.
+        km = min(km, 2)
         if (present(force_lev_x)) then
             lx = min(14, max(4, force_lev_x))
         else if (uniform_lev > 0) then
             lx = min(14, max(4, uniform_lev))
         else
-            lx = min(6, max(4, bl_near_wall_max_lev(fld%tr, d, dt, 4) - 1))
+            lx = min(10, max(4, bl_near_wall_max_lev(fld%tr, d, dt, 4)))
             if (present(g_wall_fun)) then
                 lx_g = detect_lev_x_fun(g_wall_fun, tau, d, dt, 0, max_lev, min_lev_hint=lx)
                 lx = max(lx, lx_g)
@@ -882,9 +912,9 @@ contains
         logical, intent(in), optional :: smooth_pfield
 
         real(rk), parameter :: eps_m = epsilon(1.0_rk)
-        integer :: nbx, ib, j, ix, ix_pk, ib_pk, j_pk, m, ip
-        real(rk) :: wx, hx0, hx_min, hx, hx_best, cx, xj, x_pk, f_sten(NCX)
-        real(rk) :: fsc, tail, est, best_est
+        integer :: nbx, ib, j, ix, ix_pk, ix_cv, ib_pk, j_pk, m, ip, i_probe, ix_use
+        real(rk) :: wx, hx0, hx_min, hx, hx_best, hx_cand, cx, xj, x_pk, f_sten(NCX), c8(nq)
+        real(rk) :: fsc, tail, est, best_est, max_cv, cv_b
         logical :: use_smooth
 
         dxx_phi = 0.0_rk
@@ -899,36 +929,57 @@ contains
             ! For discrete piecewise-Chebyshev pfield normal derivatives, span smoothly across
             ! quadtree element seams on the diffusive length scale sqrt(4*d*dt).
             hx_best = min(0.18_rk, max(0.03_rk, 1.8_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk))))
+        else if (bl_legacy_win) then
+            hx_best = min(0.18_rk, max(0.0625_rk, 1.8_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk))))
         else
             hx0 = min(0.0625_rk, max(wx, 0.8_rk * sqrt(4.0_rk * max(d, 0.0_rk) * max(dt, 1.0e-12_rk)), 1.0e-3_rk))
             hx_min = max(0.5_rk * wx, 5.0e-4_rk)
 
             ix_pk = maxloc(abs(phi), dim=1)
-            ib_pk = (ix_pk - 1) / nq + 1
-            j_pk = ix_pk - (ib_pk - 1) * nq
-            x_pk = ((real(ib_pk, rk) - 0.5_rk) + 0.5_rk * snode(j_pk)) * wx
-
-            hx = hx0
-            hx_best = hx0
-            best_est = huge(1.0_rk)
-            do ip = 1, MAX_H_STEPS
-                do m = 1, NCX
-                    if (m == (NCX + 1) / 2) then
-                        f_sten(m) = phi(ix_pk)
-                    else
-                        f_sten(m) = eval_1d_per(lev_x, phi, x_pk + hx * eta_cx(m))
-                    end if
-                end do
-                fsc = max(maxval(abs(f_sten)), 1.0e-30_rk)
-                tail = abs(dot_product(v2c_cx_tail(1, :), f_sten)) &
-                    + abs(dot_product(v2c_cx_tail(2, :), f_sten))
-                est = (1.0_rk / (hx * hx)) * (100.0_rk * tail + row_d2x_l1 * eps_m * fsc)
-                if (est < best_est) then
-                    best_est = est
-                    hx_best = hx
+            ! Also locate cell with sharpest high-frequency Chebyshev modes so a small-amplitude
+            ! localized spot superposed on a smooth background selects the fine local scale!
+            ix_cv = ix_pk
+            max_cv = -1.0_rk
+            do ib = 1, nbx
+                c8 = matmul(v2c, phi((ib - 1) * nq + 1 : ib * nq))
+                cv_b = abs(c8(nq - 2)) + abs(c8(nq - 1)) + abs(c8(nq))
+                if (cv_b > max_cv) then
+                    max_cv = cv_b
+                    ix_cv = (ib - 1) * nq + (nq / 2)
                 end if
-                if (tail <= 1.0e-12_rk * fsc .or. hx <= hx_min) exit
-                hx = 0.5_rk * hx
+            end do
+
+            hx_best = hx0
+            do i_probe = 1, 2
+                ix_use = merge(ix_pk, ix_cv, i_probe == 1)
+                if (i_probe == 2 .and. ix_cv == ix_pk) cycle
+                ib_pk = (ix_use - 1) / nq + 1
+                j_pk = ix_use - (ib_pk - 1) * nq
+                x_pk = ((real(ib_pk, rk) - 0.5_rk) + 0.5_rk * snode(j_pk)) * wx
+
+                hx = hx0
+                hx_cand = hx0
+                best_est = huge(1.0_rk)
+                do ip = 1, MAX_H_STEPS
+                    do m = 1, NCX
+                        if (m == (NCX + 1) / 2) then
+                            f_sten(m) = phi(ix_use)
+                        else
+                            f_sten(m) = eval_1d_per(lev_x, phi, x_pk + hx * eta_cx(m))
+                        end if
+                    end do
+                    fsc = max(maxval(abs(f_sten)), 1.0e-30_rk)
+                    tail = abs(dot_product(v2c_cx_tail(1, :), f_sten)) &
+                        + abs(dot_product(v2c_cx_tail(2, :), f_sten))
+                    est = (1.0_rk / (hx * hx)) * (100.0_rk * tail + row_d2x_l1 * eps_m * fsc)
+                    if (est < best_est) then
+                        best_est = est
+                        hx_cand = hx
+                    end if
+                    if (tail <= 1.0e-12_rk * fsc .or. hx <= hx_min) exit
+                    hx = 0.5_rk * hx
+                end do
+                hx_best = min(hx_best, hx_cand)
             end do
         end if
 
@@ -1012,7 +1063,7 @@ contains
 
         ! Superasymptotic optimal truncation guard when sqrt(4*d*dt) >> vertical spot width:
         d_dt = max(d, 0.0_rk) * max(dt, 1.0e-15_rk)
-        if (m_max >= 1 .and. d_dt > 0.0_rk) then
+        if (.not. bl_legacy_win .and. m_max >= 1 .and. d_dt > 0.0_rk) then
             do w = 0, 1
                 m0_scale = maxval(abs(a_s(:, 0, w, 0)))
                 if (m0_scale > 1.0e-12_rk) then
@@ -1052,7 +1103,8 @@ contains
                         if (r < m_max - k - j) then
                             call apply_dxx_1d_per(lev_x_out, cur, d, dt, nxt, &
                                 smooth_pfield=(k >= 1 .and. any(slices(1:m_use)%from_pfield)))
-                            if (d_dt * maxval(abs(nxt)) / real(r + 1, rk) > 4.0_rk * maxval(abs(cur))) exit
+                            if (.not. bl_legacy_win .and. &
+                                d_dt * maxval(abs(nxt)) / real(r + 1, rk) > 4.0_rk * maxval(abs(cur))) exit
                             cur = d * nxt
                         end if
                     end do
@@ -1278,10 +1330,11 @@ contains
         real(rk) :: du_p(nq, nq), v_sum(nq, nq), c_sum(nq, nq), c_du(nq, nq)
         real(rk) :: vc_prol(nq, nq, 4), vc_true(nq, nq, 4)
         integer :: cache_lev(ROW_CACHE_SZ), cache_ir(ROW_CACHE_SZ), cache_n, cache_ptr
-        real(rk), allocatable :: cache_tab(:,:,:,:,:)
+        real(rk), allocatable :: cache_tab(:,:,:,:,:), du_init(:,:)
+        logical, allocatable :: has_du_init(:)
         integer, allocatable :: cand_b(:)
-        integer :: pass, b, nb_snap, n_split, k, c, lev_b, ic_b, ir_b, cic, cir, ipr, w, q
-        logical :: any_split, ok_bal
+        integer :: pass, b, nb_init, nb_snap, n_split, k, c, lev_b, ic_b, ir_b, cic, cir, ipr, w, q
+        logical :: any_split, ok_bal, use_cached
 
         call bl_init()
         status = 1
@@ -1314,16 +1367,23 @@ contains
         cache_n = 0
         cache_ptr = 0
 
+        nb_init = u_work%tr%nbox
+        allocate(du_init(np, nb_init), has_du_init(nb_init))
+        du_init = 0.0_rk
+        has_du_init = .false.
+
         if (adaptive_refine .and. tol_tree > 0.0_rk) then
-            call tree_norms(u_work%tr, u_work%val(:, 1:u_work%tr%nbox), ref_l2, ref_linf)
+            call tree_norms(u_work%tr, u_work%val(:, 1:nb_init), ref_l2, ref_linf)
             bl_l2_sq = 0.0_rk
-            do b = 1, u_work%tr%nbox
+            do b = 1, nb_init
                 if (u_work%tr%child(1, b) /= 0) cycle
                 call box_geom(u_work%tr, b, cx, cz, w_b)
                 if (cz - 0.5_rk * w_b > z_bl .and. 1.0_rk - (cz + 0.5_rk * w_b) > z_bl) cycle
                 call eval_du_bl_box(u_work%tr%level(b), u_work%tr%icol(b), u_work%tr%irow(b), &
                     cx, cz, w_b, lev_x, alpha_c, d, dt, n_q, s_nodes, w_nodes, m_max, z_bl, &
                     cache_lev, cache_ir, cache_tab, cache_n, cache_ptr, du_p)
+                du_init(:, b) = reshape(du_p, [np])
+                has_du_init(b) = .true.
                 bl_l2_sq = bl_l2_sq + sum(du_p**2) * (w_b * w_b / real(np, rk))
             end do
             ref_l2 = max(ref_l2, sqrt(bl_l2_sq), 1.0e-14_rk)
@@ -1342,11 +1402,29 @@ contains
 
                     ic_b = u_work%tr%icol(b)
                     ir_b = u_work%tr%irow(b)
-                    call eval_du_bl_box(lev_b, ic_b, ir_b, cx, cz, w_b, lev_x, alpha_c, &
-                        d, dt, n_q, s_nodes, w_nodes, m_max, z_bl, &
-                        cache_lev, cache_ir, cache_tab, cache_n, cache_ptr, du_p)
-                    call prolong_to_children(du_p, vc_prol)
+                    use_cached = .false.
+                    if (b <= nb_init) use_cached = has_du_init(b)
+                    if (use_cached) then
+                        du_p = reshape(du_init(:, b), [nq, nq])
+                    else
+                        call eval_du_bl_box(lev_b, ic_b, ir_b, cx, cz, w_b, lev_x, alpha_c, &
+                            d, dt, n_q, s_nodes, w_nodes, m_max, z_bl, &
+                            cache_lev, cache_ir, cache_tab, cache_n, cache_ptr, du_p)
+                    end if
 
+                    ! Check sub-grid spectral-tail cancellation BEFORE evaluating 4 hypothetical children!
+                    if (w_b <= 4.0_rk * delta_char) then
+                        v_sum = reshape(u_work%val(:, b), [nq, nq]) + du_p
+                        c_sum = matmul(v2c, matmul(v_sum, transpose(v2c)))
+                        c_du = matmul(v2c, matmul(du_p, transpose(v2c)))
+                        tail_sum = w_b * (maxval(abs(c_sum(nq - 1:nq, :))) &
+                            + maxval(abs(c_sum(:, nq - 1:nq))))
+                        tail_du = w_b * (maxval(abs(c_du(nq - 1:nq, :))) &
+                            + maxval(abs(c_du(:, nq - 1:nq))))
+                        if (tail_sum <= max(tol_tree * ref_l2, 0.25_rk * tail_du)) cycle
+                    end if
+
+                    call prolong_to_children(du_p, vc_prol)
                     cw = 0.5_rk * w_b
                     do c = 1, 4
                         cic = 2 * ic_b - 1 + mod(c - 1, 2)
@@ -1361,17 +1439,6 @@ contains
                     err_b = box_l2_diff(vc_prol, vc_true, w_b)
                     err_inf = w_b * maxval(abs(vc_prol - vc_true))
 
-                    ! Preserve exact nodal cancellation of sub-grid BL modes when u_work and du_p cancel on b:
-                    if (w_b <= 4.0_rk * delta_char) then
-                        v_sum = reshape(u_work%val(:, b), [nq, nq]) + du_p
-                        c_sum = matmul(v2c, matmul(v_sum, transpose(v2c)))
-                        c_du = matmul(v2c, matmul(du_p, transpose(v2c)))
-                        tail_sum = w_b * (maxval(abs(c_sum(nq - 1:nq, :))) &
-                            + maxval(abs(c_sum(:, nq - 1:nq))))
-                        tail_du = w_b * (maxval(abs(c_du(nq - 1:nq, :))) &
-                            + maxval(abs(c_du(:, nq - 1:nq))))
-                        if (tail_sum <= max(tol_tree * ref_l2, 0.25_rk * tail_du)) cycle
-                    end if
                     probe_err = 0.0_rk
                     ! Sub-nodal wall probe so very thin layers (delta_char << w_b) cannot hide.
                     if ((ir_b == 1 .or. ir_b == 2**lev_b) .and. w_b > 2.0_rk * delta_char) then
@@ -1442,15 +1509,21 @@ contains
             end if
         end if
 
-        ! Superimpose delta_u^BL on all near-wall leaf boxes.
+        ! Superimpose delta_u^BL on all near-wall leaf boxes (reusing cached unsplit du_init!).
         do b = 1, u_work%tr%nbox
             if (u_work%tr%child(1, b) /= 0) cycle
             call box_geom(u_work%tr, b, cx, cz, w_b)
             if (cz - 0.5_rk * w_b > z_bl .and. 1.0_rk - (cz + 0.5_rk * w_b) > z_bl) cycle
-            call eval_du_bl_box(u_work%tr%level(b), u_work%tr%icol(b), u_work%tr%irow(b), &
-                cx, cz, w_b, lev_x, alpha_c, d, dt, n_q, s_nodes, w_nodes, m_max, z_bl, &
-                cache_lev, cache_ir, cache_tab, cache_n, cache_ptr, du_p)
-            u_work%val(:, b) = u_work%val(:, b) + reshape(du_p, [np])
+            use_cached = .false.
+            if (b <= nb_init) use_cached = has_du_init(b)
+            if (use_cached) then
+                u_work%val(:, b) = u_work%val(:, b) + du_init(:, b)
+            else
+                call eval_du_bl_box(u_work%tr%level(b), u_work%tr%icol(b), u_work%tr%irow(b), &
+                    cx, cz, w_b, lev_x, alpha_c, d, dt, n_q, s_nodes, w_nodes, m_max, z_bl, &
+                    cache_lev, cache_ir, cache_tab, cache_n, cache_ptr, du_p)
+                u_work%val(:, b) = u_work%val(:, b) + reshape(du_p, [np])
+            end if
             if (.not. all(ieee_is_finite(u_work%val(:, b)))) then
                 status = 1
                 return

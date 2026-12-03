@@ -26,8 +26,8 @@ $$
 2. **近壁短时响应解析亏量补正（`wall_bl_corr = .true.`）**：
    消除奇延拓体热势在源项壁面偶阶法向导数 $\partial_z^{2k}f\big|_{z=0,1}\neq 0$（含 $f\big|_{z=0,1}\neq 0$）时由热边界层非解析半整数幂诱导的时间求积降阶，无需改动物理源项、无需额外 FGT 调用即可完整恢复 2 阶、3 阶、4 阶及 6 阶设计收敛率。
 
-3. **半线性反应扩散真自启动求解器（`solve_forced_semilinear`）**：
-   针对 $f(u,x,z,t)=\gamma u(1-u)+g(x,z,t)$ 提供**逐点隐式 Newton**（`SEMI_IMPLICIT_PT`）与 **AB–AM 预测–校正**（`SEMI_PC_AB_AM`，校正步 0 次额外 FGT），仅需 $t=0$ 初值即可自启动达到设计阶数。
+3. **半线性与一般非线性真自启动求解器（`solve_forced_semilinear`）**：
+   提供**逐点隐式 Newton**（`SEMI_IMPLICIT_PT`，每步 $s-1$ 次 FGT）、**AB–AM 预测–校正**（`SEMI_PC_AB_AM`，校正步 0 次额外 FGT）以及面向一般前向非线性算子的**三点外推黑盒预测–校正 `EAM4-PEC`**（`SEMI_PC_EAM`，每步 $s-1=3$ 次 FGT、0 次 Newton 求逆，含 4 子盒 256 点过采样二次去混淆），仅需 $t=0$ 初值即可自启动达到设计阶数。
 
 4. **动态 2:1 平衡四叉树场代数**：
    所有状态与源项定义在 $8\times 8$ 第一类 Chebyshev 叶节点上，支持精确双七次细分延拓、多树并集线性组合及保 2:1 平衡的自底向上粗化。
@@ -77,8 +77,11 @@ make clean
 # 多模态光滑源收敛验证：<method_id> <n_steps> <eps_fgt> <uniform_lev>
 ./build/forced_driver conv_modal 3 16 1.0e-10 0
 
-# 半线性反应扩散收敛验证：<order 2|4> <semi_mode 1|2> <n_steps> <eps_fgt>
+# 半线性反应扩散收敛验证：<order 2|4> <semi_mode 1|2|3> <n_steps> <eps_fgt>
 ./build/forced_driver conv_semi 4 1 16 1.0e-10
+
+# 无外源二维 Fisher-KPP 自由演化（含 EAM4-PEC 黑盒模式 semi_mode=3）：
+./build/forced_driver conv_fisher 4 3 32 1.0e-12 1 build/fisher_snap.bin
 ```
 
 ---
@@ -89,7 +92,7 @@ make clean
 
 ```fortran
 use forced_heat_solver, only: solver_cfg, step_stats, METH_SIMPSON, METH_GL3, &
-    SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, solve_forced_linear, solve_forced_semilinear
+    SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, SEMI_PC_EAM, solve_forced_linear, solve_forced_semilinear
 use forced_tree_ops, only: pfield
 
 type(solver_cfg) :: cfg
