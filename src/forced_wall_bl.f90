@@ -666,10 +666,13 @@ contains
 
         call bl_init()
         km = min(k_max, BL_M_MAX)
-        ! On discrete piecewise-Chebyshev quadtree fields, cap normal derivative extraction at
-        ! 4th order (k <= 2): by the critical-order bound (k_0' = p - 1 = 3 for p = 4), omitting
-        ! the ill-conditioned 6th normal derivative across leaf seams preserves O(dt^4) L2 accuracy
-        ! while reducing seam-jump amplification by (2/H_pf)^2 * (kappa_{10,6}/kappa_{10,4}) ~ 7e4x.
+        ! On discrete piecewise-Chebyshev quadtree fields (8x8 leaf, degree <= 7), cap normal
+        ! derivative extraction at 4th order (k <= 2): at H_pf = 0.055, k = 3 (6th normal
+        ! derivative) amplifies leaf-seam jumps by (2/H_pf)^6 * kappa_{10,6} ~ 1.21e17
+        ! ((2/H_pf)^2 * (kappa_{10,6}/kappa_{10,4}) ~ 8.4e4x worse than k = 2), whereas by
+        ! Remark 3.1 (spatial scale separation at critical order k_0' = p - 1 = 3), capping
+        ! discrete pfield extraction at k <= 2 preserves full O(dt^4) global accuracy in both
+        ! L_inf(D) and L_2(D) for all p <= 4 schemes.
         km = min(km, 2)
         if (present(force_lev_x)) then
             lx = min(14, max(4, force_lev_x))

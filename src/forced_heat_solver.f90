@@ -48,6 +48,7 @@ module forced_heat_solver
         logical :: merge_un = .true.   ! merge u_n + w_1 * f(t_n) into 1 H(dt) call
         logical :: coarsen_step = .true.
         logical :: wall_bl_corr = .true.
+        logical :: clamp_at_max_lev = .true.
     end type solver_cfg
 
     type, public :: step_stats
@@ -308,6 +309,7 @@ contains
         integer(int64) :: t0, t1, hz
         integer :: nlp, nadd
         logical :: do_clamp
+        real(rk) :: dt_fail_ms
 
         status = 1
         if (.not. valid_cfg(cfg) .or. .not. ieee_is_finite(s_lag) .or. s_lag <= 0.0_rk) return
@@ -322,13 +324,15 @@ contains
         call system_clock(t1)
 
         if (status == ADAPTIVE_CAPACITY .and. .not. do_clamp .and. nlp < cfg%max_lev) then
+            dt_fail_ms = elapsed_ms(t0, t1, hz)
             st%fgt_calls = st%fgt_calls + 1_int64
-            st%fgt_total_ms = st%fgt_total_ms + elapsed_ms(t0, t1, hz)
+            st%fgt_kernel_ms = st%fgt_kernel_ms + dt_fail_ms
+            st%fgt_total_ms = st%fgt_total_ms + dt_fail_ms
             nadd = cfg%max_lev - nlp
             call system_clock(t0, hz)
             call adaptive_heat(in_fld%tr, in_fld%val, cfg%d, s_lag, cfg%eps_fgt, cfg%route, &
                 out_fld%tr, out_fld%val, status, q=q, max_boxes=cfg%max_ext_boxes, &
-                extra_levels=nadd, clamp_level=.true.)
+                extra_levels=nadd, clamp_level=cfg%clamp_at_max_lev)
             call system_clock(t1)
         end if
 
@@ -1524,7 +1528,7 @@ contains
     ! AM2 (for order 2) or Richardson-extrapolated Simpson (for order 4).
     ! Supports SEMI_IMPLICIT_PT (pointwise Newton, s-1 FGT/step), SEMI_PC_AB_AM
     ! (AB-AM predictor-corrector, s+1 FGT/step), and SEMI_PC_EAM (right-endpoint
-    ! Lagrange-extrapolated P(EC)^2E black-box predictor-corrector, s-1 FGT/step).
+    ! Lagrange-extrapolated PECE black-box predictor-corrector, s-1 FGT/step).
     subroutine solve_forced_semilinear(u0_fun, g_fun, gamma_nl, t_final, n_steps, &
         order_s, semi_mode, cfg, u_end, total_st, steady_step_st, status)
         procedure(space_time_fun) :: u0_fun, g_fun
@@ -1668,7 +1672,7 @@ contains
                 if (status /= 0) return
 
                 if (semi_mode == SEMI_PC_EAM) then
-                    ! Right-endpoint Lagrange-extrapolated P(EC)^2E predictor-corrector:
+                    ! 4th-order Explicit Adams-Moulton Predictor-Corrector PECE:
                     ! s - 1 FGT calls/step (3 for EAM4, 1 for EAM2), 0 Newton / 0 algebraic structure assumptions.
                     if (order_s == 2) then
                         if (hist%count >= 2) then
