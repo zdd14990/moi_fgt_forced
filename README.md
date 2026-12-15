@@ -24,10 +24,10 @@ $$
    | `METH_GL3 (5)` | 步内 3 点 Gauss–Legendre | $O(\Delta t^6)$ | 自启动 | **4 次** |
 
 2. **近壁短时响应解析亏量补正（`wall_bl_corr = .true.`）**：
-   消除奇延拓体热势在源项壁面偶阶法向导数 $\partial_z^{2k}f\big|_{z=0,1}\neq 0$（含 $f\big|_{z=0,1}\neq 0$）时由热边界层非解析半整数幂诱导的时间求积降阶，无需改动物理源项、无需额外 FGT 调用即可完整恢复 2 阶、3 阶、4 阶及 6 阶设计收敛率。
+   消除奇延拓体热势在源项壁面偶阶法向导数 $\partial_z^{2k}f\big|_{z=0,1}\neq 0$（含 $f\big|_{z=0,1}\neq 0$）时由热边界层非解析半整数幂诱导的时间求积降阶，修正项直接加在体热势上。表中给出各格式的设计阶。实际误差还取决于空间分辨率、时间步长和数据光滑性。
 
 3. **半线性与一般非线性真自启动求解器（`solve_forced_semilinear`）**：
-   提供**逐点隐式求根**（`SEMI_IMPLICIT_PT`，二次反应采用无大数相减 Citardauq 闭式根，每步 $s-1$ 次 FGT）、**AB–AM 预测–校正**（`SEMI_PC_AB_AM`，校正步 0 次额外 FGT）以及面向一般前向非线性算子的**三点外推黑盒 $\mathrm{PECE}$ 预测–校正 `EAM4-PEC`**（`SEMI_PC_EAM`，每步 2 次非线性求值、$s-1=3$ 次 FGT、0 次求逆，含 4 子盒 256 点过采样二次去混淆），仅需 $t=0$ 初值即可自启动达到设计阶数。
+   提供**逐点隐式求根**（`SEMI_IMPLICIT_PT`，二次反应采用无大数相减 Citardauq 闭式根，每步 $s-1$ 次 FGT）、**AB–AM 预测–校正**（`SEMI_PC_AB_AM`，校正步 0 次额外 FGT）以及面向一般前向非线性算子的**三点外推黑盒 $\mathrm{PECE}$ 预测–校正 `EAM4-PEC`**（`SEMI_PC_EAM`，每步 2 次非线性求值、$s-1=3$ 次 FGT、0 次求逆，含 4 子盒 256 点过采样二次去混淆），从 $t=0$ 的初值启动。
 
 4. **动态 2:1 平衡四叉树场代数**：
    所有状态与源项定义在 $8\times 8$ 第一类 Chebyshev 叶节点上，支持精确双七次细分延拓、多树并集线性组合及保 2:1 平衡的自底向上粗化。
@@ -91,6 +91,7 @@ make clean
 链接 `build/libmoi_forced.a` 与 `build/libmoi_heat.a`，并在编译时添加 `-Ibuild/obj`：
 
 ```fortran
+use moi_cheb, only: rk
 use forced_heat_solver, only: solver_cfg, step_stats, METH_SIMPSON, METH_GL3, &
     SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, SEMI_PC_EAM, solve_forced_linear, solve_forced_semilinear
 use forced_tree_ops, only: pfield
@@ -111,6 +112,13 @@ call solve_forced_linear(u0_fun, f_src_fun, t_final, n_steps, METH_GL3, cfg, &
 
 ---
 
+## 使用和诊断
+
+- 默认采用严格分辨率检查。如果 `status` 非零，请先检查参数和网格，丢弃该次输出。容量不足时可提高 `max_lev`、`max_phys_boxes`、`max_ext_boxes` 或 `extra_levels`。只有明确接受封顶近似时才设置 `clamp_at_max_lev=.true.`。
+- 对窄源项，可在 `cfg%probes(2,n)` 的每列传入一个已知位置的 `(x,z)`。有限采样无法保证检出任意黑盒函数中的窄峰。
+- 变步长推进使用实际时间节点，壁面修正覆盖求积中用到的最大滞后。双周期问题应关闭壁面修正。
+- `make check` 同时运行底层网格操作和壁面历史的独立回归测试。
+
 ## 目录结构
 
 ```text
@@ -122,6 +130,7 @@ moi_fgt_forced/
 │   ├── forced_wall_bl.f90      # 近壁短时渐近求积亏量补正、i^n erfc 求值与高阶法向导数提取
 │   └── forced_heat_solver.f90  # 单步/多步 Duhamel 热势推进与半线性反应扩散求解器
 ├── tests/
+│   ├── forced_ops_guards.f90  # 首次调用、网格转移、历史时间与异常输入测试
 │   └── forced_driver.f90       # 四倍精度数学校验、对抗审计及线性/半线性收敛与计时驱动
 └── vendor/
     ├── moi_fgt/                # 内置无源自适应裁剪 MOI-FGT 算子模块

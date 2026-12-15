@@ -118,30 +118,127 @@ c----------------------------------------------------------------------c
       real *8 fvals(nd,n,n)
       complex *16 tab_poly2pw(n,npw)
       complex *16 pwexp(npw,((npw+1)/2),nd)
-      complex *16 ff(n,((npw+1)/2)),cd
+      complex *16 ff(nd,n,((npw+1)/2)),cd,cdv(nd),tb,z1,z2,z3,z4
 c
-      do ind = 1,nd
+      if (nd.eq.1) then
          do m1 = 1,n
             do k2 = 1,((npw+1)/2)
                cd = 0.0d0
                do m2 = 1,n
-                  cd = cd+tab_poly2pw(m2,k2)*fvals(ind,m1,m2)
+                  cd = cd+tab_poly2pw(m2,k2)*fvals(1,m1,m2)
                enddo
-               ff(m1,k2) = cd
+               ff(1,m1,k2) = cd
             enddo
          enddo
-c
          do k2 = 1,((npw+1)/2)
             do k1 = 1,npw
                cd = 0.0d0
                do m1 = 1,n
-                  cd = cd+tab_poly2pw(m1,k1)*ff(m1,k2)
+                  cd = cd+tab_poly2pw(m1,k1)*ff(1,m1,k2)
                enddo
-               pwexp(k1,k2,ind) = cd
+               pwexp(k1,k2,1) = cd
             enddo
          enddo
-c
-      enddo
+      elseif (nd.eq.2) then
+         do k2 = 1,((npw+1)/2)
+            do m1 = 1,n
+               z1 = 0.0d0
+               z2 = 0.0d0
+               do m2 = 1,n
+                  tb = tab_poly2pw(m2,k2)
+                  z1 = z1+tb*fvals(1,m1,m2)
+                  z2 = z2+tb*fvals(2,m1,m2)
+               enddo
+               ff(1,m1,k2) = z1
+               ff(2,m1,k2) = z2
+            enddo
+         enddo
+         do k2 = 1,((npw+1)/2)
+            do k1 = 1,npw
+               z1 = 0.0d0
+               z2 = 0.0d0
+               do m1 = 1,n
+                  tb = tab_poly2pw(m1,k1)
+                  z1 = z1+tb*ff(1,m1,k2)
+                  z2 = z2+tb*ff(2,m1,k2)
+               enddo
+               pwexp(k1,k2,1) = z1
+               pwexp(k1,k2,2) = z2
+            enddo
+         enddo
+      elseif (nd.eq.4) then
+         do k2 = 1,((npw+1)/2)
+            do m1 = 1,n
+               z1 = 0.0d0
+               z2 = 0.0d0
+               z3 = 0.0d0
+               z4 = 0.0d0
+               do m2 = 1,n
+                  tb = tab_poly2pw(m2,k2)
+                  z1 = z1+tb*fvals(1,m1,m2)
+                  z2 = z2+tb*fvals(2,m1,m2)
+                  z3 = z3+tb*fvals(3,m1,m2)
+                  z4 = z4+tb*fvals(4,m1,m2)
+               enddo
+               ff(1,m1,k2) = z1
+               ff(2,m1,k2) = z2
+               ff(3,m1,k2) = z3
+               ff(4,m1,k2) = z4
+            enddo
+         enddo
+         do k2 = 1,((npw+1)/2)
+            do k1 = 1,npw
+               z1 = 0.0d0
+               z2 = 0.0d0
+               z3 = 0.0d0
+               z4 = 0.0d0
+               do m1 = 1,n
+                  tb = tab_poly2pw(m1,k1)
+                  z1 = z1+tb*ff(1,m1,k2)
+                  z2 = z2+tb*ff(2,m1,k2)
+                  z3 = z3+tb*ff(3,m1,k2)
+                  z4 = z4+tb*ff(4,m1,k2)
+               enddo
+               pwexp(k1,k2,1) = z1
+               pwexp(k1,k2,2) = z2
+               pwexp(k1,k2,3) = z3
+               pwexp(k1,k2,4) = z4
+            enddo
+         enddo
+      else
+         do k2 = 1,((npw+1)/2)
+            do m1 = 1,n
+               do ind = 1,nd
+                  cdv(ind) = 0.0d0
+               enddo
+               do m2 = 1,n
+                  tb = tab_poly2pw(m2,k2)
+                  do ind = 1,nd
+                     cdv(ind) = cdv(ind)+tb*fvals(ind,m1,m2)
+                  enddo
+               enddo
+               do ind = 1,nd
+                  ff(ind,m1,k2) = cdv(ind)
+               enddo
+            enddo
+         enddo
+         do k2 = 1,((npw+1)/2)
+            do k1 = 1,npw
+               do ind = 1,nd
+                  cdv(ind) = 0.0d0
+               enddo
+               do m1 = 1,n
+                  tb = tab_poly2pw(m1,k1)
+                  do ind = 1,nd
+                     cdv(ind) = cdv(ind)+tb*ff(ind,m1,k2)
+                  enddo
+               enddo
+               do ind = 1,nd
+                  pwexp(k1,k2,ind) = cdv(ind)
+               enddo
+            enddo
+         enddo
+      endif
       
       return
       end subroutine
@@ -566,11 +663,96 @@ c----------------------------------------------------------------------c
       implicit real *8 (a-h,o-z)
       real *8 pot(nd,n,n)
       complex *16 tab_pw2pot(npw,n)
-      complex *16 pwexp(npw,((npw+1)/2),nd),cd
-      complex *16 ff(n,((npw+1)/2))
+      complex *16 pwexp(npw,((npw+1)/2),nd),cd,tb,z1,z2,z3,z4
+      complex *16 ff(((npw+1)/2),n),ff2(((npw+1)/2),n)
+      complex *16 ff3(((npw+1)/2),n),ff4(((npw+1)/2),n)
 c
       npw2=npw/2
       
+      if (nd.eq.2) then
+         do m2 = 1,((npw+1)/2)
+         do k1 = 1,n
+            z1=0.0d0
+            z2=0.0d0
+            do m1 = 1,npw
+               tb = tab_pw2pot(m1,k1)
+               z1 = z1+tb*pwexp(m1,m2,1)
+               z2 = z2+tb*pwexp(m1,m2,2)
+            enddo
+            ff(m2,k1) = z1
+            ff2(m2,k1) = z2
+         enddo
+         enddo
+         do k2 = 1,n
+         do k1 = 1,n
+            z1 = 0.0d0
+            z2 = 0.0d0
+            do m2 = 1,npw2
+               tb = tab_pw2pot(m2,k2)
+               z1 = z1+tb*ff(m2,k1)
+               z2 = z2+tb*ff2(m2,k1)
+            enddo
+            m2=((npw+1)/2)
+            if (m2.gt.npw2) then
+               tb = tab_pw2pot(m2,k2)
+               z1 = z1+tb*ff(m2,k1)/2
+               z2 = z2+tb*ff2(m2,k1)/2
+            endif
+            pot(1,k1,k2)=pot(1,k1,k2)+dreal(z1)*2
+            pot(2,k1,k2)=pot(2,k1,k2)+dreal(z2)*2
+         enddo
+         enddo
+         return
+      elseif (nd.eq.4) then
+         do m2 = 1,((npw+1)/2)
+         do k1 = 1,n
+            z1=0.0d0
+            z2=0.0d0
+            z3=0.0d0
+            z4=0.0d0
+            do m1 = 1,npw
+               tb = tab_pw2pot(m1,k1)
+               z1 = z1+tb*pwexp(m1,m2,1)
+               z2 = z2+tb*pwexp(m1,m2,2)
+               z3 = z3+tb*pwexp(m1,m2,3)
+               z4 = z4+tb*pwexp(m1,m2,4)
+            enddo
+            ff(m2,k1) = z1
+            ff2(m2,k1) = z2
+            ff3(m2,k1) = z3
+            ff4(m2,k1) = z4
+         enddo
+         enddo
+         do k2 = 1,n
+         do k1 = 1,n
+            z1 = 0.0d0
+            z2 = 0.0d0
+            z3 = 0.0d0
+            z4 = 0.0d0
+            do m2 = 1,npw2
+               tb = tab_pw2pot(m2,k2)
+               z1 = z1+tb*ff(m2,k1)
+               z2 = z2+tb*ff2(m2,k1)
+               z3 = z3+tb*ff3(m2,k1)
+               z4 = z4+tb*ff4(m2,k1)
+            enddo
+            m2=((npw+1)/2)
+            if (m2.gt.npw2) then
+               tb = tab_pw2pot(m2,k2)
+               z1 = z1+tb*ff(m2,k1)/2
+               z2 = z2+tb*ff2(m2,k1)/2
+               z3 = z3+tb*ff3(m2,k1)/2
+               z4 = z4+tb*ff4(m2,k1)/2
+            endif
+            pot(1,k1,k2)=pot(1,k1,k2)+dreal(z1)*2
+            pot(2,k1,k2)=pot(2,k1,k2)+dreal(z2)*2
+            pot(3,k1,k2)=pot(3,k1,k2)+dreal(z3)*2
+            pot(4,k1,k2)=pot(4,k1,k2)+dreal(z4)*2
+         enddo
+         enddo
+         return
+      endif
+
       do ind = 1,nd
          do m2 = 1,((npw+1)/2)
          do k1 = 1,n
@@ -578,7 +760,7 @@ c
             do m1 = 1,npw
                cd = cd+tab_pw2pot(m1,k1)*pwexp(m1,m2,ind)
             enddo
-            ff(k1,m2) = cd
+            ff(m2,k1) = cd
          enddo
          enddo
 c
@@ -586,11 +768,11 @@ c
          do k1 = 1,n
             cd = 0.0d0
             do m2 = 1,npw2
-               cd = cd+tab_pw2pot(m2,k2)*ff(k1,m2)
+               cd = cd+tab_pw2pot(m2,k2)*ff(m2,k1)
             enddo
             m2=((npw+1)/2)
             if (m2.gt.npw2) then
-               cd = cd+tab_pw2pot(m2,k2)*ff(k1,m2)/2
+               cd = cd+tab_pw2pot(m2,k2)*ff(m2,k1)/2
             endif
             pot(ind,k1,k2)=pot(ind,k1,k2)+dreal(cd)*2
          enddo
@@ -1818,27 +2000,25 @@ C
       integer nd,j,ind,nexp
       complex *16 pwexp1(nexp,nd)
       complex *16 pwexp2(nexp,nd)
-      complex *16 wshift(nexp)
-c      
-c     BLAS does not have vector elementwise multiplication
-c     level 2 zgbmv (i.e., treat one vector as a diagonal matrix) seems slower
-c     than simple do loop!
-c      
-c      integer incx,incy
-c      complex *16 alpha, beta
-C
-c      alpha = 1.0d0
-c      beta = 1.0d0
-c      incx = 1
-c      incy = 1
-      
-      do ind=1,nd
-      do j=1,nexp
-         pwexp2(j,ind) = pwexp2(j,ind) + pwexp1(j,ind)*wshift(j)
-      enddo
-c         call zgbmv('n',nexp,nexp,0,0,alpha,wshift,1,
-c     1       pwexp1(1,ind),incx,beta,pwexp2(1,ind),incy)
-      enddo
+      complex *16 wshift(nexp),ws
+      if (nd.eq.1) then
+         do j=1,nexp
+            pwexp2(j,1) = pwexp2(j,1) + pwexp1(j,1)*wshift(j)
+         enddo
+      elseif (nd.eq.2) then
+         do j=1,nexp
+            ws = wshift(j)
+            pwexp2(j,1) = pwexp2(j,1) + pwexp1(j,1)*ws
+            pwexp2(j,2) = pwexp2(j,2) + pwexp1(j,2)*ws
+         enddo
+      else
+         do j=1,nexp
+            ws = wshift(j)
+            do ind=1,nd
+               pwexp2(j,ind) = pwexp2(j,ind) + pwexp1(j,ind)*ws
+            enddo
+         enddo
+      endif
 c
       return
       end
@@ -1925,17 +2105,27 @@ C
       integer nd,j,ind,nexp
       complex *16 pwexp1(nexp,nd)
       complex *16 pwexp2(nexp,nd)
-      complex *16 wshift(nexp)
+      complex *16 wshift(nexp),ws
 
 C
-      do ind=1,nd
-      do j=1,nexp
-         pwexp2(j,ind) = pwexp1(j,ind)*wshift(j)
-      enddo
-c     Intel MKL subroutine for elementwise vector multiplication
-c     slower than simple do loop
-c         call vzmul(nexp,wshift,pwexp1(1,ind),pwexp2(1,ind))
-      enddo
+      if (nd.eq.1) then
+         do j=1,nexp
+            pwexp2(j,1) = pwexp1(j,1)*wshift(j)
+         enddo
+      elseif (nd.eq.2) then
+         do j=1,nexp
+            ws = wshift(j)
+            pwexp2(j,1) = pwexp1(j,1)*ws
+            pwexp2(j,2) = pwexp1(j,2)*ws
+         enddo
+      else
+         do j=1,nexp
+            ws = wshift(j)
+            do ind=1,nd
+               pwexp2(j,ind) = pwexp1(j,ind)*ws
+            enddo
+         enddo
+      endif
 c
       return
       end

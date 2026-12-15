@@ -28,6 +28,14 @@ module moi_tree
         end function point_fun
     end interface
 
+    integer, parameter :: pow2_tbl(0:21) = [ &
+        1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, &
+        4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152]
+    real(rk), parameter :: inv_pow2_tbl(0:21) = 1.0_rk / real(pow2_tbl, rk)
+    ! The next power of two above 4*cap must fit a signed 32-bit slot.
+    integer, parameter, public :: tree_capacity_limit = 2**28
+    public :: uniform_box_count
+
     public :: box_indicator, point_fun
     public :: tree_new, tree_split, tree_find, tree_leaf_at, box_geom, box_nodes
     public :: tree_balance, tree_build, tree_uniform, tree_leaves, tree_nleaves
@@ -55,51 +63,72 @@ contains
         type(qtree), intent(inout) :: t
         integer(ik8), intent(in) :: key
         integer, intent(in) :: val
-        integer :: s
+        integer :: s, probe
         s = hslot(t, key)
-        do while (t%hval(s) /= 0)
-            if (t%hkey(s) == key) exit
+        do probe = 1, size(t%hval)
+            if (t%hval(s) == 0 .or. t%hkey(s) == key) then
+                t%hkey(s) = key
+                t%hval(s) = val
+                return
+            end if
             s = s + 1
-            if (s > t%hmask+1) s = 1
+            if (s > size(t%hval)) s = 1
         end do
-        t%hkey(s) = key
-        t%hval(s) = val
+        error stop 'qtree hash table is full'
     end subroutine hinsert
+
+    logical function hash_shape_ok(t) result(ok)
+        type(qtree), intent(in) :: t
+        integer :: n
+        ok = .false.
+        if (.not.allocated(t%hkey) .or. .not.allocated(t%hval)) return
+        n = size(t%hval)
+        if (n < 2 .or. n > 4*tree_capacity_limit) return
+        ok = lbound(t%hkey,1)==1 .and. lbound(t%hval,1)==1 .and. size(t%hkey)==n &
+            .and. t%hmask==n-1 .and. iand(n,n-1)==0
+    end function hash_shape_ok
 
     integer function tree_find(t, lev, ic, ir) result(b)
         type(qtree), intent(in) :: t
         integer, intent(in) :: lev, ic, ir
         integer(ik8) :: key
-        integer :: s
+        integer :: s, probe
         b = 0
         if (lev < 0 .or. lev > 21) return
-        if (ic < 1 .or. ir < 1 .or. ic > 2**lev .or. ir > 2**lev) return
+        if (ic < 1 .or. ir < 1 .or. ic > pow2_tbl(lev) .or. ir > pow2_tbl(lev)) return
+        if (.not.hash_shape_ok(t)) return
         key = mkkey(lev, ic, ir)
         s = hslot(t, key)
-        do while (t%hval(s) /= 0)
+        do probe = 1, size(t%hval)
+            if (t%hval(s) == 0) return
             if (t%hkey(s) == key) then
-                b = t%hval(s)
+                if (t%hval(s)>0 .and. t%hval(s)<=t%nbox) b = t%hval(s)
                 return
             end if
             s = s + 1
-            if (s > t%hmask+1) s = 1
+            if (s > size(t%hval)) s = 1
         end do
     end function tree_find
 
-    subroutine tree_new(t, cap)
+    subroutine tree_new(t, cap, status)
         type(qtree), intent(out) :: t
         integer, intent(in) :: cap
-        integer :: hs
+        integer, intent(out), optional :: status
+        integer :: hs, io
+        if (present(status)) status=0
+        if (cap < 1 .or. cap > tree_capacity_limit) error stop 'qtree capacity out of range'
         call cheb_init()
         t%hard_cap = cap
         t%cap = cap
-        allocate(t%level(cap), t%icol(cap), t%irow(cap), t%parent(cap), t%child(4,cap))
+        allocate(t%level(cap), t%icol(cap), t%irow(cap), t%parent(cap), t%child(4,cap), stat=io)
+        if (io /= 0) goto 900
         hs = 1
         do while (hs < 4*cap)
             hs = hs*2
         end do
         t%hmask = hs-1
-        allocate(t%hkey(hs), t%hval(hs))
+        allocate(t%hkey(hs), t%hval(hs), stat=io)
+        if (io /= 0) goto 900
         t%hkey = 0
         t%hval = 0
         t%nbox = 1
@@ -110,6 +139,10 @@ contains
         t%parent(1) = 0
         t%child(:,1) = 0
         call hinsert(t, mkkey(0,1,1), 1)
+        return
+900     t = qtree()
+        if (.not.present(status)) error stop 'qtree allocation failed'
+        status=io
     end subroutine tree_new
 
     subroutine grow_tree(t)
@@ -117,7 +150,7 @@ contains
         type(qtree) :: larger
         integer :: n, b
         n = t%nbox
-        call tree_new(larger, min(t%hard_cap, max(n+4, 2*t%cap)))
+        call tree_new(larger, min(tree_capacity_limit, t%hard_cap, max(n+4, 2*t%cap)))
         larger%level(:n) = t%level(:n)
         larger%icol(:n) = t%icol(:n)
         larger%irow(:n) = t%irow(:n)
@@ -161,7 +194,7 @@ contains
         if (b < 1 .or. b > t%nbox) error stop 'qtree invalid box index'
         if (t%child(1,b) /= 0) return
         if (t%level(b) >= 20) error stop 'qtree maximum level exceeded'
-        if (t%nbox+4 > t%hard_cap) error stop 'qtree hard budget exceeded'
+        if (t%nbox > min(t%hard_cap,tree_capacity_limit)-4) error stop 'qtree hard budget exceeded'
         if (t%nbox+4 > t%cap) call grow_tree(t)
         do c = 1, 4
             id = t%nbox + c
@@ -181,7 +214,7 @@ contains
         type(qtree), intent(in) :: t
         integer, intent(in) :: b
         real(rk), intent(out) :: cx, cz, w
-        w = 1.0_rk/2.0_rk**t%level(b)
+        w = inv_pow2_tbl(t%level(b))
         cx = (t%icol(b)-0.5_rk)*w
         cz = (t%irow(b)-0.5_rk)*w
     end subroutine box_geom
@@ -199,16 +232,29 @@ contains
     integer function tree_leaf_at(t, x, z) result(b)
         type(qtree), intent(in) :: t
         real(rk), intent(in) :: x, z
-        real(rk) :: xw, zc, cx, cz, w
+        real(rk) :: xw, zc, cx, cz, hw
         integer :: c
         xw = wrap_x(x)
         zc = clamp_z(z)
         b = 1
+        cx = 0.5_rk
+        cz = 0.5_rk
+        hw = 0.25_rk
         do while (t%child(1,b) /= 0)
-            call box_geom(t, b, cx, cz, w)
             c = 1
-            if (xw >= cx) c = c + 1
-            if (zc >= cz) c = c + 2
+            if (xw >= cx) then
+                c = c + 1
+                cx = cx + hw
+            else
+                cx = cx - hw
+            end if
+            if (zc >= cz) then
+                c = c + 2
+                cz = cz + hw
+            else
+                cz = cz - hw
+            end if
+            hw = 0.5_rk * hw
             b = t%child(c,b)
         end do
     end function tree_leaf_at
@@ -219,35 +265,54 @@ contains
     end function tree_max_level
 
     ! 2:1 balance across edges and corners, periodic in x, walls in z.
+    ! Each leaf at lev >= 2 touches at most 3 unique neighbor parent cells at lev - 1.
     subroutine tree_balance(t)
         type(qtree), intent(inout) :: t
         logical :: changed
-        integer :: b, dx, dz, lev, ic, ir, n2, pc, pr, cov
-        real(rk) :: px, pz, w
+        integer :: b, lev, ic, ir, np2, pc0, pr0, pc1, pr1, cov
+        real(rk) :: wp
         do
             changed = .false.
             b = 1
             do while (b <= t%nbox)
                 if (t%child(1,b) == 0 .and. t%level(b) >= 2) then
                     lev = t%level(b)
-                    n2 = 2**lev
-                    w = 1.0_rk/n2
-                    do dz = -1, 1
-                        do dx = -1, 1
-                            if (dx == 0 .and. dz == 0) cycle
-                            ir = t%irow(b) + dz
-                            if (ir < 1 .or. ir > n2) cycle
-                            ic = modulo(t%icol(b) + dx - 1, n2) + 1
-                            pc = (ic+1)/2
-                            pr = (ir+1)/2
-                            if (tree_find(t, lev-1, pc, pr) /= 0) cycle
-                            px = (ic-0.5_rk)*w
-                            pz = (ir-0.5_rk)*w
-                            cov = tree_leaf_at(t, px, pz)
+                    np2 = pow2_tbl(lev - 1)
+                    wp = inv_pow2_tbl(lev - 1)
+                    ic = t%icol(b)
+                    ir = t%irow(b)
+                    pc0 = ishft(ic + 1, -1)
+                    pr0 = ishft(ir + 1, -1)
+                    if (iand(ic, 1) == 1) then
+                        pc1 = pc0 - 1
+                        if (pc1 < 1) pc1 = np2
+                    else
+                        pc1 = pc0 + 1
+                        if (pc1 > np2) pc1 = 1
+                    end if
+                    if (iand(ir, 1) == 1) then
+                        pr1 = pr0 - 1
+                    else
+                        pr1 = pr0 + 1
+                    end if
+
+                    if (tree_find(t, lev-1, pc1, pr0) == 0) then
+                        cov = tree_leaf_at(t, (pc1-0.5_rk)*wp, (pr0-0.5_rk)*wp)
+                        call tree_split(t, cov)
+                        changed = .true.
+                    end if
+                    if (pr1 >= 1 .and. pr1 <= np2) then
+                        if (tree_find(t, lev-1, pc0, pr1) == 0) then
+                            cov = tree_leaf_at(t, (pc0-0.5_rk)*wp, (pr1-0.5_rk)*wp)
                             call tree_split(t, cov)
                             changed = .true.
-                        end do
-                    end do
+                        end if
+                        if (tree_find(t, lev-1, pc1, pr1) == 0) then
+                            cov = tree_leaf_at(t, (pc1-0.5_rk)*wp, (pr1-0.5_rk)*wp)
+                            call tree_split(t, cov)
+                            changed = .true.
+                        end if
+                    end if
                 end if
                 b = b + 1
             end do
@@ -256,32 +321,38 @@ contains
     end subroutine tree_balance
 
     ! Validate dyadic partition, parent-child links, hash table, and 2:1 balance.
-    logical function tree_valid(t, periodic_z) result(ok)
+    logical function tree_valid(t, periodic_z, require_balance) result(ok)
         type(qtree), intent(in) :: t
-        logical, intent(in), optional :: periodic_z
+        logical, intent(in), optional :: periodic_z, require_balance
         logical :: dp
         logical, allocatable :: seen(:)
-        integer :: b, c, id, lev, n2, dx, dz, ic, ir
+        integer :: b, c, id, lev, n2, np2, ic, ir, pc0, pr0, pc1, pr1
         ok = .false.
         dp = .false.
         if (present(periodic_z)) dp = periodic_z
-        if (t%nbox < 1 .or. t%hmask < 1) return
+        if (t%nbox < 1 .or. t%nbox > tree_capacity_limit) return
+        if (t%cap < t%nbox .or. t%cap > tree_capacity_limit .or. t%hard_cap < t%nbox) return
+        if (.not.hash_shape_ok(t)) return
         if (.not. (allocated(t%level) .and. allocated(t%icol) .and. allocated(t%irow) &
             .and. allocated(t%parent) .and. allocated(t%child) &
             .and. allocated(t%hkey) .and. allocated(t%hval))) return
-        if (size(t%level) < t%nbox .or. size(t%icol) < t%nbox .or. size(t%irow) < t%nbox &
-            .or. size(t%parent) < t%nbox .or. size(t%child, 1) /= 4 &
-            .or. size(t%child, 2) < t%nbox) return
-        if (size(t%hkey) /= t%hmask + 1 .or. size(t%hval) /= t%hmask + 1) return
+        if (size(t%level) < t%cap .or. size(t%icol) < t%cap .or. size(t%irow) < t%cap &
+            .or. size(t%parent) < t%cap .or. size(t%child, 1) /= 4 &
+            .or. size(t%child, 2) < t%cap) return
+        if (lbound(t%level,1)/=1 .or. lbound(t%icol,1)/=1 .or. lbound(t%irow,1)/=1 &
+            .or. lbound(t%parent,1)/=1 .or. any(lbound(t%child)/=1)) return
+        if (t%cap >= size(t%hval)) return
+        if (count(t%hval/=0) /= t%nbox) return
         if (t%level(1) /= 0 .or. t%icol(1) /= 1 .or. t%irow(1) /= 1 .or. t%parent(1) /= 0) return
 
-        allocate(seen(t%nbox))
+        allocate(seen(t%nbox),stat=id)
+        if (id/=0) return
         seen = .false.
         seen(1) = .true.
         do b = 1, t%nbox
             lev = t%level(b)
             if (lev < 0 .or. lev > 20) return
-            n2 = 2**lev
+            n2 = pow2_tbl(lev)
             if (t%icol(b) < 1 .or. t%icol(b) > n2) return
             if (t%irow(b) < 1 .or. t%irow(b) > n2) return
             if (tree_find(t, lev, t%icol(b), t%irow(b)) /= b) return
@@ -298,21 +369,42 @@ contains
             end do
         end do
         if (.not. all(seen)) return
+        if (present(require_balance)) then
+            if (.not.require_balance) then
+                ok=.true.
+                return
+            end if
+        end if
 
         do b = 1, t%nbox
             if (t%child(1, b) /= 0 .or. t%level(b) < 2) cycle
             lev = t%level(b)
-            n2 = 2**lev
-            do dz = -1, 1
-                ir = t%irow(b) + dz
-                if (dp) ir = modulo(ir - 1, n2) + 1
-                if (ir < 1 .or. ir > n2) cycle
-                do dx = -1, 1
-                    if (dx == 0 .and. dz == 0) cycle
-                    ic = modulo(t%icol(b) + dx - 1, n2) + 1
-                    if (tree_find(t, lev - 1, (ic + 1)/2, (ir + 1)/2) == 0) return
-                end do
-            end do
+            np2 = pow2_tbl(lev - 1)
+            ic = t%icol(b)
+            ir = t%irow(b)
+            pc0 = ishft(ic + 1, -1)
+            pr0 = ishft(ir + 1, -1)
+            if (iand(ic, 1) == 1) then
+                pc1 = pc0 - 1
+                if (pc1 < 1) pc1 = np2
+            else
+                pc1 = pc0 + 1
+                if (pc1 > np2) pc1 = 1
+            end if
+            if (iand(ir, 1) == 1) then
+                pr1 = pr0 - 1
+            else
+                pr1 = pr0 + 1
+            end if
+            if (dp) then
+                if (pr1 < 1) pr1 = np2
+                if (pr1 > np2) pr1 = 1
+            end if
+            if (tree_find(t, lev - 1, pc1, pr0) == 0) return
+            if (pr1 >= 1 .and. pr1 <= np2) then
+                if (tree_find(t, lev - 1, pc0, pr1) == 0) return
+                if (tree_find(t, lev - 1, pc1, pr1) == 0) return
+            end if
         end do
         ok = .true.
     end function tree_valid
@@ -339,11 +431,23 @@ contains
         call tree_balance(t)
     end subroutine tree_build
 
+    ! Zero signals an invalid level or an unrepresentable hash table.
+    pure integer function uniform_box_count(lev) result(n)
+        integer, intent(in) :: lev
+        integer(ik8) :: boxes
+        n = 0
+        if (lev < 0 .or. lev > 20) return
+        boxes = (4_ik8**(lev+1)-1_ik8)/3_ik8
+        if (boxes <= tree_capacity_limit-8) n = int(boxes)
+    end function uniform_box_count
+
     subroutine tree_uniform(t, lev)
         type(qtree), intent(out) :: t
         integer, intent(in) :: lev
-        integer :: b
-        call tree_new(t, (4**(lev+1))/3 + 8)
+        integer :: b, boxes
+        boxes = uniform_box_count(lev)
+        if (boxes == 0) error stop 'qtree uniform level exceeds capacity'
+        call tree_new(t, boxes + 8)
         b = 1
         do while (b <= t%nbox)
             if (t%level(b) < lev) call tree_split(t, b)
@@ -403,7 +507,8 @@ contains
         call interp_matrix([xi], mx)
         call interp_matrix([zeta], mz)
         v = reshape(vals(:,b), [nq,nq])
-        u = dot_product(mx(1,:), matmul(v, mz(1,:)))
+        ! Preserve constants exactly, including on extrapolated faces.
+        u = v(1,1) + dot_product(mx(1,:), matmul(v - v(1,1), mz(1,:)))
     end function tree_eval_pt
 
     ! Evaluate field (on tree t) at the nodes of a box of geometry (cx,cz,w).
@@ -476,7 +581,7 @@ contains
         linf = 0.0_rk
         do b = 1, t%nbox
             if (t%child(1,b) /= 0) cycle
-            w = 1.0_rk/2.0_rk**t%level(b)
+            w = inv_pow2_tbl(t%level(b))
             s = 0.0_rk
             do j = 1, nq
                 do i = 1, nq

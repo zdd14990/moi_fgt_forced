@@ -134,20 +134,23 @@ c
       real *8 fin(nd,norder,norder)
       real *8 fout(nd,norder,norder)
       real *8 umat(norder,norder,2)
-      real *8, allocatable :: work(:,:,:)
-      
-      allocate(work(nd,norder,norder))
+      real *8 work(nd,norder,norder),ddv(nd),uv
 
       if (itype.eq.0) then
 c        transform in x
          do j=1,norder
          do k=1,norder
             do ind=1,nd
-               dd=0
-               do k1=1,norder
-                  dd=dd+umat(k,k1,1)*fin(ind,k1,j)
+               ddv(ind)=0.0d0
+            enddo
+            do k1=1,norder
+               uv=umat(k,k1,1)
+               do ind=1,nd
+                  ddv(ind)=ddv(ind)+uv*fin(ind,k1,j)
                enddo
-               work(ind,k,j)=dd
+            enddo
+            do ind=1,nd
+               work(ind,k,j)=ddv(ind)
             enddo
          enddo
          enddo
@@ -155,11 +158,16 @@ c        transform in y
          do i=1,norder
          do k=1,norder
             do ind=1,nd
-               dd=0
-               do i1=1,norder
-                  dd=dd+umat(i,i1,2)*work(ind,k,i1)
+               ddv(ind)=0.0d0
+            enddo
+            do i1=1,norder
+               uv=umat(i,i1,2)
+               do ind=1,nd
+                  ddv(ind)=ddv(ind)+uv*work(ind,k,i1)
                enddo
-               fout(ind,k,i)=dd
+            enddo
+            do ind=1,nd
+               fout(ind,k,i)=ddv(ind)
             enddo
          enddo
          enddo
@@ -529,19 +537,22 @@ c
       real *8 fin(nd,n1,n1)
       real *8 fout(nd,n2,n2)
       real *8 umat(n1,n2,2)
-      real *8, allocatable :: work(:,:,:)
-      
-      allocate(work(nd,n2,n1))
+      real *8 work(nd,n2,n1),ddv(nd),uv
 
 c     transform in x
       do j=1,n1
       do k=1,n2
          do ind=1,nd
-            dd=0
-            do k1=1,n1
-               dd=dd+umat(k1,k,1)*fin(ind,k1,j)
+            ddv(ind)=0.0d0
+         enddo
+         do k1=1,n1
+            uv=umat(k1,k,1)
+            do ind=1,nd
+               ddv(ind)=ddv(ind)+uv*fin(ind,k1,j)
             enddo
-            work(ind,k,j)=dd
+         enddo
+         do ind=1,nd
+            work(ind,k,j)=ddv(ind)
          enddo
       enddo
       enddo
@@ -549,11 +560,16 @@ c     transform in y
       do i=1,n2
       do k=1,n2
          do ind=1,nd
-            dd=0
-            do i1=1,n1
-               dd=dd+umat(i1,i,2)*work(ind,k,i1)
+            ddv(ind)=0.0d0
+         enddo
+         do i1=1,n1
+            uv=umat(i1,i,2)
+            do ind=1,nd
+               ddv(ind)=ddv(ind)+uv*work(ind,k,i1)
             enddo
-            fout(ind,k,i)=dd
+         enddo
+         do ind=1,nd
+            fout(ind,k,i)=ddv(ind)
          enddo
       enddo
       enddo

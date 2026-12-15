@@ -28,6 +28,7 @@ module moi_native
         integer(int64) :: calls = 0_int64, work(6) = 0_int64
         integer :: meta(6) = 0
         real(rk) :: audit(6) = 0.0_rk, kernel_ms = 0.0_rk, total_ms = 0.0_rk
+        logical :: wall_underresolved=.false.
     end type native_stats
 
 contains
@@ -50,7 +51,7 @@ contains
             call adaptive_heat(src, v, d, s, eps, route, out, u, status, q=qa, &
                 max_boxes=max_boxes, extra_levels=extra_levels, clamp_level=clamp_level)
             q = native_stats(qa%nb, qa%actual, qa%cap, qa%sources, qa%calls, qa%work, &
-                qa%meta, qa%audit, qa%kernel_ms, qa%total_ms)
+                qa%meta, qa%audit, qa%kernel_ms, qa%total_ms, qa%wall_underresolved)
         else
             call adaptive_heat(src, v, d, s, eps, route, out, u, status, &
                 max_boxes=max_boxes, extra_levels=extra_levels, clamp_level=clamp_level)

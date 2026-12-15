@@ -1591,7 +1591,8 @@ c
 
       n=max(iptype,1)
       morder=norder
-c     when ndim=1, use the last two coefficients
+c     Both parities on each axis must be visible. Keep the radial
+c     cutoff on mixed modes and explicitly include the two outer bands.
       if (ndim.eq.1) morder=norder-1
       
       rsum = 0
@@ -1603,7 +1604,8 @@ cccc           i1=i1+iind2p(k,i)
            i1=i1+(iind2p(k,i)+1)**n
         enddo
 cccc        if(i1.eq.norder-1) then
-        if(i1 .ge. morder**n) then
+        if(i1 .ge. morder**n.or.(ndim.eq.2.and.
+     1     maxval(iind2p(:,i)).ge.norder-2)) then
           rmask(i) = 1.0d0
           rsum = rsum + 1
         endif

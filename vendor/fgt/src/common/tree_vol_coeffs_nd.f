@@ -879,55 +879,48 @@ c           max scaled error in the functions
 c
         implicit none
         integer n,i,iptype,idim,nd
-        real *8 rscale,erra
+        real *8 rscale,erra,rm,val
         real *8 fcoefs(nd,n),rmask(n)
-        real *8, allocatable :: errtmp(:),ftmp(:,:)
-        real *8 alpha, beta
+        real *8 errtmp(nd)
 
-        allocate(errtmp(nd),ftmp(nd,n))
-
-        alpha = 1.0d0
-        beta = 0.0d0
-   
-        erra = 0
+        erra = 0.0d0
         do idim=1,nd
-          errtmp(idim) = 0
+          errtmp(idim) = 0.0d0
         enddo
         if(iptype.eq.0) then
           do i=1,n
             if(rmask(i).gt.0.5d0) then
               do idim = 1,nd
-                if(errtmp(idim).lt.abs(fcoefs(idim,i))) 
-     1             errtmp(idim)=abs(fcoefs(idim,i))
+                val = abs(fcoefs(idim,i))
+                if(errtmp(idim).lt.val) errtmp(idim)=val
               enddo
             endif
           enddo
-        endif
-
-        if(iptype.eq.1) then
-          do i=1,n 
-            do idim=1,nd
-              ftmp(idim,i) = abs(fcoefs(idim,i))
-            enddo
+        elseif(iptype.eq.1) then
+          do i=1,n
+            rm = rmask(i)
+            if (rm.ne.0.0d0) then
+              do idim=1,nd
+                errtmp(idim) = errtmp(idim) + rm*abs(fcoefs(idim,i))
+              enddo
+            endif
           enddo
-          call dgemv_f77('n',nd,n,alpha,ftmp,nd,rmask,1,beta,errtmp,1)
-        endif
-
-
-        if(iptype.eq.2) then
-          do i=1,n 
-            do idim=1,nd
-              ftmp(idim,i) = fcoefs(idim,i)**2
-            enddo
+        elseif(iptype.eq.2) then
+          do i=1,n
+            rm = rmask(i)
+            if (rm.ne.0.0d0) then
+              do idim=1,nd
+                val = fcoefs(idim,i)
+                errtmp(idim) = errtmp(idim) + rm*(val*val)
+              enddo
+            endif
           enddo
-          call dgemv_f77('n',nd,n,alpha,ftmp,nd,rmask,1,beta,errtmp,1)
-
           do idim=1,nd
             errtmp(idim) = sqrt(errtmp(idim))
           enddo
         endif
 
-        erra = 0
+        erra = 0.0d0
         do idim=1,nd
           if(errtmp(idim).gt.erra) erra = errtmp(idim)
         enddo
@@ -2025,6 +2018,7 @@ c    ichild       in/out: integer(8,nboxes)
 c                 ichild(j,i) is the jth child of box i
 c
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
 c     Calling sequence variables and temporary variables
       integer ndim,nboxes,nlevels,npbox,nd
       double precision centers(ndim,nboxes)
@@ -2051,34 +2045,45 @@ c     Calling sequence variables and temporary variables
 
 c     Temporary variables
       integer i,j,k,l,ilevstart(0:nlevels+1)
-      integer ibox,ilev, curbox,idim,nblev,mc
+      integer ibox,ilev, curbox,idim,nblev,mc,nbact
 
+      nbact = max(1, min(nboxes, nboxes0 + nnewboxes))
       ilevstart(0)=0
       call cumsum(nlevels+1,nblock(0),ilevstart(1))
       mc=2**ndim
       nhess=ndim*(ndim+1)/2
       
-      allocate(tilevel(nboxes),tiparent(nboxes),tnchild(nboxes))
-      allocate(tichild(mc,nboxes),iboxtocurbox(nboxes))
-      allocate(tpot(nd,npbox,nboxes),tcenters(ndim,nboxes))
-      allocate(tcoefsp(nd,npbox,nboxes))
+      allocate(tilevel(nbact),tiparent(nbact),tnchild(nbact),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tichild(mc,nbact),iboxtocurbox(nbact),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tpot(nd,npbox,nbact),tcenters(ndim,nbact),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tcoefsp(nd,npbox,nbact),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
-      if (ifpgh.ge.2) allocate(tgrad(nd,ndim,npbox,nboxes))
-      if (ifpgh.ge.3) allocate(thess(nd,nhess,npbox,nboxes))
+      if (ifpgh.ge.2) then
+         allocate(tgrad(nd,ndim,npbox,nbact),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      if (ifpgh.ge.3) then
+         allocate(thess(nd,nhess,npbox,nbact),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
       
       do ilev = 0,nlevels
          tladdr(1,ilev) = laddr(1,ilev)
          tladdr(2,ilev) = laddr(2,ilev)
       enddo
-      call vol_tree_copy(ndim,nd,nboxes,npbox,centers,ilevel,
+      call vol_tree_copy(ndim,nd,nbact,npbox,centers,ilevel,
      1    iparent,nchild,ichild,pot,tcenters,tilevel,
      2    tiparent,tnchild,tichild,tpot)
 
-      ntot=nd*npbox*nboxes
+      ntot=nd*npbox*nbact
       call dcopy_f77(ntot,coefsp,1,tcoefsp,1)
-      ntotg=ntot*ndim
+      if (ifpgh.ge.2) ntotg=ntot*ndim
       if (ifpgh.ge.2) call dcopy_f77(ntotg,grad,1,tgrad,1)
-      ntoth=ntot*nhess
+      if (ifpgh.ge.3) ntoth=ntot*nhess
       if (ifpgh.ge.3) call dcopy_f77(ntoth,hess,1,thess,1)
       
 c     Rearrange old arrays now
@@ -2090,8 +2095,8 @@ c     Rearrange old arrays now
       enddo
 
       np=nd*npbox
-      ng=np*ndim
-      nh=np*nhess
+      if (ifpgh.ge.2) ng=np*ndim
+      if (ifpgh.ge.3) nh=np*nhess
       
       curbox = laddr(1,1)
       do ilev=1,nlevels
@@ -2152,15 +2157,307 @@ c     using the mapping iboxtocurbox
       enddo
 
       return
+ 9900 nnewboxes=-1
+      return
       end
 c
 c
 c
 c
-      subroutine vol_tree_coarsen(nd,ndim,reps,ipoly,norder,npbox,
+
+c     Each output channel sets its own tolerance. Accumulate a scaled
+c     weighted sum of squares so small fields do not vanish on squaring.
+      subroutine moi_channel_norms(ndim,ipoly,nd,nlevels,itree,
+     1    iptr,boxsize,norder,npbox,fvals,norms)
+      implicit none
+      integer ndim,ipoly,nd,nlevels,itree(*),iptr(8),norder,npbox
+      integer lev,b,i,m
+      real*8 boxsize(0:nlevels),fvals(nd,npbox,*),norms(nd)
+      real*8 xs(ndim,npbox),wts(npbox),utmp,vtmp,sc,x,peak(nd)
+      call polytens_exps_nd(ndim,ipoly,1,norder,'f',xs,
+     1    utmp,1,vtmp,1,wts)
+      norms=0d0
+      peak=0d0
+      do lev=0,nlevels
+         sc=(boxsize(lev)/2d0)**ndim
+         do b=itree(2*lev+1),itree(2*lev+2)
+            if(itree(iptr(4)+b-1).ne.0) cycle
+            do i=1,npbox
+               do m=1,nd
+                  x=abs(fvals(m,i,b))
+                  if(x.eq.0d0) cycle
+                  if(x.gt.peak(m)) then
+                     norms(m)=norms(m)*(peak(m)/x)**2+wts(i)*sc
+                     peak(m)=x
+                  else
+                     norms(m)=norms(m)+(x/peak(m))**2*wts(i)*sc
+                  endif
+               enddo
+            enddo
+         enddo
+      enddo
+      norms=peak*sqrt(norms)
+      end
+
+c     A zero field permits a zero residual only. Keep the ratio finite
+c     for the logarithmic refinement-depth estimate.
+      real*8 function moi_channel_ratio(err,tol)
+      implicit none
+      real*8 err,tol
+      moi_channel_ratio=huge(1d0)
+      if(err.eq.0d0) then
+         moi_channel_ratio=0d0
+         return
+      endif
+      if(tol.le.0d0) return
+      if(tol.lt.1d0) then
+         if(err.ge.huge(1d0)*tol) return
+      endif
+      moi_channel_ratio=err/tol
+      end
+
+c     Compare each masked coefficient norm with its own threshold.
+c     Replicating a field must not change the refinement decision.
+      subroutine moi_tail_ratio(nd,npbox,coef,rmask,rscale,rsum,
+     1    tol,ratio)
+      implicit none
+      integer nd,npbox,i,m
+      real*8 coef(nd,npbox),rmask(npbox),rscale,rsum,tol(nd),ratio
+      real*8 tail(nd),moi_channel_ratio
+      tail=0d0
+      do i=1,npbox
+         if(rmask(i).eq.0d0) cycle
+         do m=1,nd
+            tail(m)=hypot(tail(m),sqrt(rmask(i))*coef(m,i))
+         enddo
+      enddo
+      ratio=0d0
+      do m=1,nd
+         ratio=max(ratio,moi_channel_ratio(tail(m)*rscale/rsum,
+     1        tol(m)))
+      enddo
+      end
+
+c     Evaluate the local expansion at off-grid targets, without another
+c     traversal. The original expansion workspace stores packed complex
+c     numbers as real pairs (same layout as the gnd_pw2pgh path).
+      subroutine moi_probe_packed(nd,npw,raw,table,p)
+      implicit none
+      integer nd,npw
+      real*8 raw(*),p(nd,3,3)
+      complex*16 table(npw,3)
+      call g2d_pw2pot(nd,3,npw,raw,table,p)
+      end
+
+c     One row per check point, one column per source node. Integrate
+c     the source Chebyshev basis, then convert to nodal weights. A
+c     bounded cache amortises repeated offsets on each dyadic level.
+      subroutine moi_probe_weights(n,k,s,delta,period,h,bs,dx,u,w)
+      implicit none
+      integer n,k,i,j,l,img,slot
+      real*8 s(k),delta,period,h,bs,dx,u(n,n),w(k,n)
+      real*8 lambda,t,dist,a,f(n),fx(n),fxx(n),key(6)
+      real*8, save :: keys(6,127)=0d0,tabs(9,8,127)
+      real*8, save :: xg(64),wg(64),tg(8,64)
+      real*8 dum1(64,64),dum2(64,64)
+      logical, save :: have_gauss=.false.
+C$OMP THREADPRIVATE(keys,tabs,xg,wg,tg,have_gauss)
+      key=(/delta,period,h,bs,dx,dble(k)/)
+      slot=1+modulo(nint(4d0*dx/min(h,bs))+13*exponent(h)
+     1         +29*exponent(bs),127)
+      if(all(keys(:,slot).eq.key)) then
+         w=tabs(1:k,:,slot)
+         return
+      endif
+      lambda=2d0*sqrt(delta)/bs
+      if(lambda.gt.0.125d0.and..not.have_gauss) then
+         call legeexps(1,64,xg,dum1,dum2,wg)
+         tg(1,:)=1d0
+         tg(2,:)=xg
+         do i=3,n
+            tg(i,:)=2d0*xg*tg(i-1,:)-tg(i-2,:)
+         enddo
+         have_gauss=.true.
+      endif
+      w=0d0
+c     Sum all relevant images in each coordinate independently. This
+c     also handles the repeated copies of a root or a level-one leaf.
+      do img=-1,1
+         dist=dx+img*period
+         if(abs(dist).gt.0.5d0*(bs+h)+7d0*sqrt(delta)) cycle
+         do j=1,k
+            t=(2d0*dist+h*s(j))/bs
+            if(abs(t)-1d0.gt.7d0*lambda) cycle
+            if(lambda.le.0.125d0) then
+               call mk_chebtab_recur(n,t,lambda,bs,f,fx,fxx)
+            else
+               f=0d0
+               do l=1,64
+                  a=(t-xg(l))/lambda
+                  if(abs(a).gt.7d0) cycle
+                  f=f+tg(:,l)*(exp(-a*a)*wg(l)*bs*0.5d0)
+               enddo
+            endif
+            w(j,:)=w(j,:)+matmul(f,u)
+         enddo
+      enddo
+      keys(:,slot)=key
+      tabs(1:k,:,slot)=w
+      end
+
+c     Check the actual heat integral against the output polynomial.
+c     'probe' already includes any far-field plane waves. Add only
+c     the original source leaves in the inherited direct list. Unlike
+c     another interpolation of the field, these probes see diffusion
+c     layers even when all interior nodes see the same polynomial.
+      subroutine moi_probe_ratio(nd,n,b,ctr,width,level,nl,list,
+     1     delta,src,u,coef,tol,k,probe,ratio)
+      implicit none
+      integer nd,n,b,level(*),nl,list(*),k,i,j,m,a
+      real*8 ctr(2,*),width(0:*),delta,src(nd,n,n,*),u(n,n)
+      real*8 coef(nd,n,n),tol(nd),probe(nd,k,k),ratio
+      real*8 h,bs,s(k),wx(k,n),wz(k,n),basis(k,n),pred(k,k)
+      real*8 sample(n,n)
+      real*8 moi_channel_ratio
+      h=width(level(b))
+      do i=1,k
+         s(i)=-cos(acos(-1d0)*dble(i-1)/dble(k-1))
+      enddo
+      s(1)=-1d0
+      s((k+1)/2)=0d0
+      s(k)=1d0
+      do i=1,nl
+         a=list(i)
+         bs=width(level(a))
+         call moi_probe_weights(n,k,s,delta,width(0),h,bs,
+     1        ctr(1,b)-ctr(1,a),u,wx)
+         if(all(wx.eq.0d0)) cycle
+         call moi_probe_weights(n,k,s,delta,width(0),h,bs,
+     1        ctr(2,b)-ctr(2,a),u,wz)
+         if(all(wz.eq.0d0)) cycle
+         do m=1,nd
+            sample=src(m,1:n,1:n,a)
+            probe(m,:,:)=probe(m,:,:)+matmul(wx,
+     1           matmul(sample,transpose(wz)))
+         enddo
+      enddo
+      basis(:,1)=1d0
+      basis(:,2)=s
+      do j=3,n
+         basis(:,j)=2d0*s*basis(:,j-1)-basis(:,j-2)
+      enddo
+      ratio=0d0
+      do m=1,nd
+         pred=matmul(basis,matmul(coef(m,:,:),transpose(basis)))
+         ratio=max(ratio,moi_channel_ratio(
+     1       maxval(abs(probe(m,:,:)-pred)),tol(m)))
+      enddo
+      end
+
+c     Only the physical quadrant needs kernel probes. Mirror its
+c     decisions exactly for the x copy and the odd z reflection.
+      integer function moi_physical_leaf(e,it,ip,c)
+      implicit none
+      integer e,it(*),ip(8),lev,ch,b
+      real*8 c(2,*),x,z
+      moi_physical_leaf=0
+      x=mod(c(1,e),1d0)
+      z=min(c(2,e),2d0-c(2,e))
+      b=1
+      do lev=1,it(ip(2)+e-1)
+         ch=1
+         if(x.gt.c(1,b)) ch=ch+1
+         if(z.gt.c(2,b)) ch=ch+2
+         b=it(ip(5)+4*(b-1)+ch-1)
+         if(b.lt.1) return
+      enddo
+      if(c(1,b).eq.x.and.c(2,b).eq.z) moi_physical_leaf=b
+      end
+
+c     A very thin Dirichlet layer can be invisible to the interior
+c     Chebyshev samples and hence to the tail estimator. Evaluate the
+c     reconstructed trace at both z endpoints touching z=0,1,2 in
+c     the MOI supercell. The l1 norm over *all* horizontal modes bounds
+c     the whole edge, even if the field vanishes at the box midpoint.
+      real*8 function moi_wall_ratio(nd,n,coef,center,h,tol)
+      implicit none
+      integer nd,n,i,j,m,side
+      real*8 coef(nd,n,n),center(*),h,tol(nd),z,edge,val,scale
+      real*8 moi_channel_ratio
+      moi_wall_ratio=0d0
+      do side=-1,1,2
+         z=center(2)+side*(0.5d0*h)
+c        Centers and widths are dyadic, so the endpoint test is exact.
+         if(z.ne.dnint(z)) cycle
+         do m=1,nd
+            edge=0d0
+            scale=0d0
+            do i=1,n
+               val=0d0
+               do j=n,1,-1
+                  val=coef(m,i,j)+side*val
+                  scale=scale+abs(coef(m,i,j))
+               enddo
+               edge=edge+abs(val)
+            enddo
+c           Allow roundoff in the transform and the endpoint sums.
+            moi_wall_ratio=max(moi_wall_ratio,moi_channel_ratio(
+     1         edge,max(tol(m),128d0*epsilon(1d0)*scale)))
+         enddo
+      enddo
+      end
+
+c     Evaluate the proposed parent at every child node. If the child
+c     was itself merged in this pass, also descend to every original
+c     leaf, whose data remain intact until the final reorganization.
+      recursive subroutine moi_merge_error(nd,ndim,norder,npbox,mc,
+     1    children,coef,fvals,merged,p2c,umat,tol,ratio)
+      implicit none
+      integer nd,ndim,norder,npbox,mc,children(mc),merged(mc,*)
+      integer j,b,m
+      real*8 coef(nd,npbox),fvals(nd,npbox,*),tol(nd),ratio
+      real*8 p2c(norder,norder,ndim,mc),umat(norder,norder,ndim)
+      real*8 pred(nd,npbox),subcoef(nd,npbox),err,moi_channel_ratio
+      real*8 faces(2,norder),dif(norder,norder)
+      real*8 edge(2,norder)
+c     Include faces and corners of every original leaf, where an
+c     extrapolated parent may disagree despite small interior errors.
+c     Both Legendre and Chebyshev bases equal (+/-1)**k there.
+      if(ndim.eq.2) then
+         faces(1,:)=sum(umat(1:norder:2,:,1),dim=1)
+         faces(2,:)=faces(1,:)+sum(umat(2:norder:2,:,1),dim=1)
+         faces(1,:)=faces(1,:)-sum(umat(2:norder:2,:,1),dim=1)
+      endif
+      do j=1,mc
+         b=children(j)
+         call ortho_eval_nd(ndim,nd,norder,coef,norder,pred,
+     1        p2c(1,1,1,j))
+         do m=1,nd
+            err=maxval(abs(pred(m,:)-fvals(m,:,b)))
+            if(ndim.eq.2.and.err.le.tol(m)) then
+               dif=reshape(pred(m,:)-fvals(m,:,b),(/norder,norder/))
+               edge=matmul(faces,dif)
+               err=max(err,maxval(abs(edge)),
+     1            maxval(abs(matmul(edge,transpose(faces)))),
+     2            maxval(abs(matmul(faces,transpose(dif)))))
+            endif
+            ratio=max(ratio,moi_channel_ratio(err,tol(m)))
+            if(ratio.gt.1d0) return
+         enddo
+         if(merged(1,b).ne.0) then
+            call ortho_trans_nd(ndim,nd,0,norder,pred,subcoef,umat)
+            call moi_merge_error(nd,ndim,norder,npbox,mc,
+     1           merged(1,b),subcoef,fvals,merged,p2c,umat,tol,ratio)
+            if(ratio.gt.1d0) return
+         endif
+      enddo
+      end
+
+      subroutine vol_tree_coarsen(nd,ndim,channel_tol,ipoly,norder,
+     3    npbox,
      1    nboxes,nlevels,ltree,itree,iptr,centers,boxsize,
      2    ifpgh,fvals,fcoefs,grad,hess,
-     3    nblock,nboxid,ndelboxes,ifdelete)
+     3    nblock,nboxid,ndelboxes,ifdelete,wall_h)
 
 c    This subroutine marks all boxes that can be coarsened
 c    and computes the expansion coefficients for parent boxes
@@ -2172,8 +2469,8 @@ c     nd - integer
 c            number of right hand sides
 c     ndim - integer
 c            dimension of the underlying space
-c     reps - double precision
-c            scaled desired precision
+c     channel_tol - double precision (nd)
+c            scaled desired precision for each channel
 c     ipoly - integer
 c            0: Legendre polynomials
 c            1: Chebyshev polynomials
@@ -2227,7 +2524,10 @@ c
 c
 c
       implicit real *8 (a-h,o-z)
-      real *8 reps
+      integer moi_alloc
+      real *8 reps,channel_tol(nd),wall_h,moi_wall_ratio
+      real *8, allocatable :: p2c(:,:,:,:)
+      integer, allocatable :: merged(:,:)
       integer nboxes,nlevels
       integer iptr(8),ltree
       integer itree(ltree),norder,npbox
@@ -2262,20 +2562,34 @@ c
       nh=nd*nhess
       
       if (ifpgh.ge.2) then
-         allocate(gvals2(nd,ndim,np2))
-         allocate(gcoefs(nd,ndim,npbox))
+         allocate(gvals2(nd,ndim,np2),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(gcoefs(nd,ndim,npbox),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
       endif
       if (ifpgh.ge.3) then
-         allocate(hvals2(nd,nhess,np2))
-         allocate(hcoefs(nd,nhess,npbox))
+         allocate(hvals2(nd,nhess,np2),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(hcoefs(nd,nhess,npbox),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
       endif
       
       call get_child_box_sign(ndim,isgn)
-      allocate(polyv(norder,n2,ndim,mc))
+      allocate(polyv(norder,n2,ndim,mc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       call get_c2p_interp_matrices(ndim,ipoly,norder,isgn,polyv)
       call get_val2coefs_matrices(ndim,ipoly,norder,umat_nd)
+      allocate(p2c(norder,norder,ndim,mc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      call get_p2c_interp_matrices(ndim,ipoly,norder,isgn,p2c)
+c     The last permitted levels may be empty. Keep the root in range.
+      nactive=min(nboxes,max(1,maxval(itree(2:2*nlevels+2:2))))
+      allocate(merged(mc,nactive),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      merged=0
+      reps=1d0
 
-      do i=1,nboxes
+      do i=1,nactive
          ifdelete(i)=0
       enddo
 
@@ -2318,30 +2632,21 @@ c           second, check whether the function can be merged
      1                n2,fvals2,polyv(1,1,1,j))
                   call tree_data_c2p_copy_nd(ndim,nd,norder,fvals2,
      1                fvals(1,1,ibox),j)
-ccc
-c                 if(jbox .gt. 325) then
-c                   do i=1, npbox
-c                     write(*,*) i, jbox, fvals(1,i,jbox),
-c     1               fvals(2,i,jbox)
-c                   enddo
-c                 endif
-ccc
                enddo
-ccc            check here?
-ccc            why isn't the array assigned after
-ccc            calling the coarsening routine?
-c               if(ibox .ge. 325) then
-c                 do i=1, npbox
-c                   write(*,*) i, ibox, fvals(1,i,ibox)
-c                 enddo
-c               endif
                call ortho_trans_nd(ndim,nd,itype,norder,fvals(1,1,ibox),
      1             fcoefs(1,1,ibox),umat_nd)
-               call fun_err(nd,npbox,fcoefs(1,1,ibox),
-     1            rmask,iptype,rscale,erra)
-cccc               print *, 'erra=',erra, eps*rsc
-               
-               erra = erra/rsum
+               call moi_tail_ratio(nd,npbox,fcoefs(1,1,ibox),
+     1             rmask,rscale,rsum,channel_tol,erra)
+               if (boxsize(ilev).gt.wall_h) then
+                  erra=max(erra,moi_wall_ratio(nd,norder,
+     1                fcoefs(1,1,ibox),centers(1,ibox),
+     2                boxsize(ilev),channel_tol))
+               endif
+               if(erra.le.reps) then
+                  call moi_merge_error(nd,ndim,norder,npbox,mc,
+     1               itree(iptr(5)+mc*(ibox-1)),fcoefs(1,1,ibox),
+     2               fvals,merged,p2c,umat_nd,channel_tol,erra)
+               endif
                if(logdec.eq.'1')write(*,*) 'COARSE ',
      1          itree(iptr(2)+ibox-1),centers(:,ibox),erra,reps
                if(erra.le.reps) then
@@ -2373,6 +2678,7 @@ cccc               print *, 'erra=',erra, eps*rsc
                   do j=1,mc
                      jbox=itree(iptr(5)+mc*(ibox-1)+j-1)
 
+                     merged(j,ibox)=jbox
                      ndelboxes=ndelboxes+1
                      nboxid(ndelboxes)=jbox
                      nblock(ilev+1)=nblock(ilev+1)+1
@@ -2399,6 +2705,8 @@ c                 nchild of ibox
         enddo
       enddo
       
+      return
+ 9900 ndelboxes=-1
       return
       end
 c
@@ -2456,6 +2764,7 @@ c     ichild       in/out: integer(8,nboxes)
 c                 ichild(j,i) is the jth child of box i
 c
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
 c     Calling sequence variables and temporary variables
       integer ndim,nboxes,nlevels,npbox,nd
       double precision centers(ndim,nboxes)
@@ -2495,27 +2804,37 @@ cccc      call prinf('nblock=*',nblock,(nlevels+1))
       mc=2**ndim
       nhess=ndim*(ndim+1)/2
       
-      allocate(tilevel(nboxes),tiparent(nboxes),tnchild(nboxes))
-      allocate(tichild(mc,nboxes),iboxtocurbox(nboxes))
-      allocate(tpot(nd,npbox,nboxes),tcenters(ndim,nboxes))
-      allocate(tcoefsp(nd,npbox,nboxes))
+      allocate(tilevel(nboxes1),tiparent(nboxes1),tnchild(nboxes1),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tichild(mc,nboxes1),iboxtocurbox(nboxes1),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tpot(nd,npbox,nboxes1),tcenters(ndim,nboxes1),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tcoefsp(nd,npbox,nboxes1),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
-      if (ifpgh.ge.2) allocate(tgrad(nd,ndim,npbox,nboxes))
-      if (ifpgh.ge.3) allocate(thess(nd,nhess,npbox,nboxes))
+      if (ifpgh.ge.2) then
+         allocate(tgrad(nd,ndim,npbox,nboxes1),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      if (ifpgh.ge.3) then
+         allocate(thess(nd,nhess,npbox,nboxes1),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
       
       do ilev = 0,nlevels
          tladdr(1,ilev) = laddr(1,ilev)
          tladdr(2,ilev) = laddr(2,ilev)
       enddo
-      call vol_tree_copy(ndim,nd,nboxes,npbox,centers,ilevel,
+      call vol_tree_copy(ndim,nd,nboxes1,npbox,centers,ilevel,
      1    iparent,nchild,ichild,pot,tcenters,tilevel,
      2    tiparent,tnchild,tichild,tpot)
 
-      ntot=nd*npbox*nboxes
+      ntot=nd*npbox*nboxes1
       call dcopy_f77(ntot,coefsp,1,tcoefsp,1)
-      ntotg=ntot*ndim
+      if (ifpgh.ge.2) ntotg=ntot*ndim
       if (ifpgh.ge.2) call dcopy_f77(ntotg,grad,1,tgrad,1)
-      ntoth=ntot*nhess
+      if (ifpgh.ge.3) ntoth=ntot*nhess
       if (ifpgh.ge.3) call dcopy_f77(ntoth,hess,1,thess,1)
       
 c     Rearrange old arrays now
@@ -2527,8 +2846,8 @@ c     Rearrange old arrays now
       enddo
 
       np=nd*npbox
-      ng=np*ndim
-      nh=np*nhess
+      if (ifpgh.ge.2) ng=np*ndim
+      if (ifpgh.ge.3) nh=np*nhess
       
       curbox = laddr(1,1)
       do ilev=1,nlevels
@@ -2586,6 +2905,8 @@ cccc            print *, curbox, ibox
       enddo
 
       return
+ 9900 ndelboxes=-1
+      return
       end
 c
 c
@@ -2611,6 +2932,7 @@ c     grad and hessian are optional input arguments so that it can be used
 c     for general box code output.
 c
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
       integer nd,norder,npbox,nlevels,nboxes,nlmax
       integer nbmax,ndim
       real *8 fvals(nd,npbox,nbmax)
@@ -2640,12 +2962,14 @@ c
       mc=2**ndim
       mnbors=3**ndim
 
-      allocate(polyv(norder,norder,ndim,mc))
+      allocate(polyv(norder,norder,ndim,mc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       call get_child_box_sign(ndim,isgn)
       call get_p2c_interp_matrices(ndim,ipoly,norder,isgn,polyv)
       call get_val2coefs_matrices(ndim,ipoly,norder,umat_nd)
 
-      allocate(iflag(nbmax))
+      allocate(iflag(nbmax),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
 c     Initialize flag array
 C$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i)
@@ -2808,6 +3132,7 @@ c        in the standard format
      1    npbox,ifpgh,fvals,coefs,grad,hess,nbmax,laddr(1,ilev),nbloc,
      2    centers,boxsize(ilev+1),nboxes,ilev,ilevel,iparent,nchild,
      3    ichild,isgn,polyv,umat_nd)
+         if(nboxes.lt.0) return
 
          laddrtail(2,ilev+1) = nboxes
       enddo
@@ -2816,6 +3141,7 @@ c     Reorganize the tree to get it back in the standard format
       call vol_tree_reorg_pgh(ndim,nd,npbox,centers,nboxes,nlevels,
      1    laddr,laddrtail,ilevel,iparent,nchild,ichild,
      2    ifpgh,fvals,coefs,grad,hess,iflag)
+         if(nboxes.lt.0) return
 
 c     Compute colleague information again      
       call computecoll(ndim,nlevels,nboxes,laddr, boxsize,
@@ -2881,6 +3207,7 @@ c      in the laddr set and the laddrtail set as well
      1    npbox,ifpgh,fvals,coefs,grad,hess,nbmax,laddr(1,ilev),nbloc,
      2    centers,boxsize(ilev+1),nboxes,ilev,ilevel,iparent,nchild,
      3    ichild,isgn,polyv,umat_nd)
+         if(nboxes.lt.0) return
 
          nbloc = laddrtail(2,ilev)-laddrtail(1,ilev)+1
          if (nbloc.gt.0) then
@@ -2895,6 +3222,7 @@ c      in the laddr set and the laddrtail set as well
      1    npbox,ifpgh,fvals,coefs,grad,hess,nbmax,laddrtail(1,ilev),
      2    nbloc,centers,boxsize(ilev+1),nboxes,ilev,ilevel,iparent,
      3    nchild,ichild,isgn,polyv,umat_nd)
+         if(nboxes.lt.0) return
 
          nbloc = laddrtail(2,ilev)-laddrtail(1,ilev)+1
 
@@ -2950,6 +3278,7 @@ c     Reorganize tree once again and we are all done
       call vol_tree_reorg_pgh(ndim,nd,npbox,centers,nboxes,nlevels,
      1    laddr,laddrtail,ilevel,iparent,nchild,ichild,
      2    ifpgh,fvals,coefs,grad,hess,iflag)
+         if(nboxes.lt.0) return
 
 c     Compute colleague information again      
       call computecoll(ndim,nlevels,nboxes,laddr, boxsize,
@@ -2957,6 +3286,8 @@ c     Compute colleague information again
      2                   ichild,iperiod,nnbors,nbors)
       
 
+      return
+ 9900 nboxes=-1
       return
       end
       
@@ -3025,6 +3356,7 @@ c                 iflag(i) is a flag for box i required to generate
 c                 level restricted tree from adaptive tree
 
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
 c     Calling sequence variables and temporary variables
       integer ndim,nboxes,nlevels,npbox,nd
       double precision centers(ndim,nboxes)
@@ -3057,13 +3389,23 @@ c     Temporary variables
 
       nhess=ndim*(ndim+1)/2
 
-      if (ifpgh.ge.2) allocate(tgrad(nd,ndim,npbox,nboxes))
-      if (ifpgh.ge.3) allocate(thess(nd,nhess,npbox,nboxes))
+      if (ifpgh.ge.2) then
+         allocate(tgrad(nd,ndim,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      if (ifpgh.ge.3) then
+         allocate(thess(nd,nhess,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
       
-      allocate(tilevel(nboxes),tiparent(nboxes),tnchild(nboxes))
-      allocate(tichild(mc,nboxes),tiflag(nboxes),iboxtocurbox(nboxes))
-      allocate(tfvals(nd,npbox,nboxes),tcenters(ndim,nboxes))
-      allocate(tcoefs(nd,npbox,nboxes))
+      allocate(tilevel(nboxes),tiparent(nboxes),tnchild(nboxes),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tichild(mc,nboxes),tiflag(nboxes),iboxtocurbox(nboxes),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tfvals(nd,npbox,nboxes),tcenters(ndim,nboxes),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tcoefs(nd,npbox,nboxes),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
       do ilev = 0,nlevels
          tladdr(1,ilev) = laddr(1,ilev)
@@ -3075,9 +3417,9 @@ c     Temporary variables
 
       ntot=nd*npbox*nboxes
       call dcopy_f77(ntot,coefs,1,tcoefs,1)
-      ntotg=ntot*ndim
+      if (ifpgh.ge.2) ntotg=ntot*ndim
       if (ifpgh.ge.2) call dcopy_f77(ntotg,grad,1,tgrad,1)
-      ntoth=ntot*nhess
+      if (ifpgh.ge.3) ntoth=ntot*nhess
       if (ifpgh.ge.3) call dcopy_f77(ntoth,hess,1,thess,1)
       
       
@@ -3093,13 +3435,14 @@ c     Rearrange old arrays now
          enddo
       enddo
 
-      allocate(ilevptr(nlevels+1),ilevptr2(nlevels))
+      allocate(ilevptr(nlevels+1),ilevptr2(nlevels),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
       ilevptr(2) = laddr(1,2)
 
       np=nd*npbox
-      ng=np*ndim
-      nh=np*nhess
+      if (ifpgh.ge.2) ng=np*ndim
+      if (ifpgh.ge.3) nh=np*nhess
 
       do ilev=2,nlevels
         nblev = laddr(2,ilev)-laddr(1,ilev)+1
@@ -3167,6 +3510,8 @@ c     using the mapping iboxtocurbox
       enddo
 
       return
+ 9900 nboxes=-1
+      return
       end
 c
 c
@@ -3178,6 +3523,7 @@ c
      2    centers,bs,nbctr,nlctr,ilevel,iparent,nchild,ichild,
      3    isgn,polyv,umat_nd)
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
       integer ndim,nd,npbox,nboxes
       real *8 fvals(nd,npbox,nboxes)
       real *8 coefs(nd,npbox,*)
@@ -3205,8 +3551,14 @@ c
       mc=2**ndim
       nhess=ndim*(ndim+1)/2
 
-      if (ifpgh.ge.2) allocate(gcoefs(nd,ndim,npbox))
-      if (ifpgh.ge.3) allocate(hcoefs(nd,nhess,npbox))
+      if (ifpgh.ge.2) then
+         allocate(gcoefs(nd,ndim,npbox),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      if (ifpgh.ge.3) then
+         allocate(hcoefs(nd,nhess,npbox),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
 
       ng = nd*ndim
       nh = nd*nhess
@@ -3216,7 +3568,8 @@ c
 
       bsh = bs/2
 
-      allocate(isum(nbloc))
+      allocate(isum(nbloc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 
       call cumsum_nz(nbloc,iflag(ifirstbox),isum)
 
@@ -3271,6 +3624,8 @@ C$OMP END PARALLEL DO
       if(nbloc.gt.0) nbctr = nbctr + isum(nbloc)*mc
 
 
+      return
+ 9900 nbctr=-1
       return
       end
 c

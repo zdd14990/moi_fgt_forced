@@ -335,7 +335,7 @@ c----------------------------------------------------------------------c
       real *8 tab_loc(n,n,-ntab:ntab)
       integer ind_loc(2,n+1,-ntab:ntab)
       integer ixy(2)
-      real *8 ff(n,n)
+      real *8 ff(nd,n,n),cdv(nd),tb,c1,c2,c3,c4
 c
       ix = ixy(1)
       iy = ixy(2)
@@ -345,29 +345,125 @@ c
 
       if (nx.eq.0 .or. ny.eq.0) return
       
-      do ind = 1,nd
-c        transform in x
-         do j2=1,n
+      if (nd.eq.1) then
          do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
-            cd=0
+         do j2=1,n
+            cd=0.0d0
             do j1=ind_loc(1,k1,ix),ind_loc(2,k1,ix)
-               cd=cd+tab_loc(j1,k1,ix)*fvals(ind,j1,j2)
+               cd=cd+tab_loc(j1,k1,ix)*fvals(1,j1,j2)
             enddo
-            ff(k1,j2)=cd
+            ff(1,j2,k1)=cd
          enddo
          enddo
-c        transfrom in y
          do k2=ind_loc(1,n+1,iy),ind_loc(2,n+1,iy)
          do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
-            cd=0
+            cd=0.0d0
             do j2=ind_loc(1,k2,iy),ind_loc(2,k2,iy)
-               cd=cd+tab_loc(j2,k2,iy)*ff(k1,j2)
+               cd=cd+tab_loc(j2,k2,iy)*ff(1,j2,k1)
             enddo
-            pot(ind,k1,k2)=pot(ind,k1,k2)+cd
+            pot(1,k1,k2)=pot(1,k1,k2)+cd
          enddo
          enddo
-c     end of the ind loop
-      enddo
+      elseif (nd.eq.2) then
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+         do j2=1,n
+            c1=0.0d0
+            c2=0.0d0
+            do j1=ind_loc(1,k1,ix),ind_loc(2,k1,ix)
+               tb=tab_loc(j1,k1,ix)
+               c1=c1+tb*fvals(1,j1,j2)
+               c2=c2+tb*fvals(2,j1,j2)
+            enddo
+            ff(1,j2,k1)=c1
+            ff(2,j2,k1)=c2
+         enddo
+         enddo
+         do k2=ind_loc(1,n+1,iy),ind_loc(2,n+1,iy)
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+            c1=0.0d0
+            c2=0.0d0
+            do j2=ind_loc(1,k2,iy),ind_loc(2,k2,iy)
+               tb=tab_loc(j2,k2,iy)
+               c1=c1+tb*ff(1,j2,k1)
+               c2=c2+tb*ff(2,j2,k1)
+            enddo
+            pot(1,k1,k2)=pot(1,k1,k2)+c1
+            pot(2,k1,k2)=pot(2,k1,k2)+c2
+         enddo
+         enddo
+      elseif (nd.eq.4) then
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+         do j2=1,n
+            c1=0.0d0
+            c2=0.0d0
+            c3=0.0d0
+            c4=0.0d0
+            do j1=ind_loc(1,k1,ix),ind_loc(2,k1,ix)
+               tb=tab_loc(j1,k1,ix)
+               c1=c1+tb*fvals(1,j1,j2)
+               c2=c2+tb*fvals(2,j1,j2)
+               c3=c3+tb*fvals(3,j1,j2)
+               c4=c4+tb*fvals(4,j1,j2)
+            enddo
+            ff(1,j2,k1)=c1
+            ff(2,j2,k1)=c2
+            ff(3,j2,k1)=c3
+            ff(4,j2,k1)=c4
+         enddo
+         enddo
+         do k2=ind_loc(1,n+1,iy),ind_loc(2,n+1,iy)
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+            c1=0.0d0
+            c2=0.0d0
+            c3=0.0d0
+            c4=0.0d0
+            do j2=ind_loc(1,k2,iy),ind_loc(2,k2,iy)
+               tb=tab_loc(j2,k2,iy)
+               c1=c1+tb*ff(1,j2,k1)
+               c2=c2+tb*ff(2,j2,k1)
+               c3=c3+tb*ff(3,j2,k1)
+               c4=c4+tb*ff(4,j2,k1)
+            enddo
+            pot(1,k1,k2)=pot(1,k1,k2)+c1
+            pot(2,k1,k2)=pot(2,k1,k2)+c2
+            pot(3,k1,k2)=pot(3,k1,k2)+c3
+            pot(4,k1,k2)=pot(4,k1,k2)+c4
+         enddo
+         enddo
+      else
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+         do j2=1,n
+            do ind=1,nd
+               cdv(ind)=0.0d0
+            enddo
+            do j1=ind_loc(1,k1,ix),ind_loc(2,k1,ix)
+               tb=tab_loc(j1,k1,ix)
+               do ind=1,nd
+                  cdv(ind)=cdv(ind)+tb*fvals(ind,j1,j2)
+               enddo
+            enddo
+            do ind=1,nd
+               ff(ind,j2,k1)=cdv(ind)
+            enddo
+         enddo
+         enddo
+         do k2=ind_loc(1,n+1,iy),ind_loc(2,n+1,iy)
+         do k1=ind_loc(1,n+1,ix),ind_loc(2,n+1,ix)
+            do ind=1,nd
+               cdv(ind)=0.0d0
+            enddo
+            do j2=ind_loc(1,k2,iy),ind_loc(2,k2,iy)
+               tb=tab_loc(j2,k2,iy)
+               do ind=1,nd
+                  cdv(ind)=cdv(ind)+tb*ff(ind,j2,k1)
+               enddo
+            enddo
+            do ind=1,nd
+               pot(ind,k1,k2)=pot(ind,k1,k2)+cdv(ind)
+            enddo
+         enddo
+         enddo
+      endif
       
       return
       end subroutine

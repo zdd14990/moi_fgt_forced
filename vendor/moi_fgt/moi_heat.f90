@@ -2,7 +2,7 @@
 module moi_heat
     use moi_cheb, only: rk, nq, np, pi
     use moi_tree, only: qtree, tree_uniform, tree_nleaves, tree_max_level, &
-        box_nodes, tree_balance, tree_new, tree_split, box_geom
+        box_nodes, tree_balance, tree_new, tree_split, box_geom, tree_valid
     use moi_map
     use ieee_arithmetic, only: ieee_is_finite
     implicit none
@@ -27,7 +27,8 @@ contains
         type(heat_plan), intent(out) :: p
         p%nbox = t%nbox
         call build_optree(t, MODE_MOI, p%moi)
-        call build_optree(t, MODE_DP, p%dp)
+        ! A wall-balanced tree need not be balanced across the z seam.
+        if (tree_valid(t,.true.)) call build_optree(t, MODE_DP, p%dp)
     end subroutine prepare_heat
 
     subroutine tree_patch(t)
@@ -68,6 +69,7 @@ contains
         real(rk), intent(in) :: d, s, eps, v(:,:)
         real(rk), intent(out) :: u(:,:)
         type(heat_times), intent(out), optional :: timing
+        if (.not.allocated(p%dp%e_of_p)) error stop "heat_periodic requires a doubly balanced tree"
         call apply(p%dp, d, s, eps, v, u, .false., timing)
     end subroutine heat_periodic
 
@@ -77,11 +79,11 @@ contains
         real(rk), intent(out) :: u(:,:)
         logical, intent(in) :: clipped
         type(heat_times), intent(out), optional :: timing
-        integer :: b, e, nb, nlev, ltree, iptr(8)
+        integer :: b, e, nb, nlev, ltree, iptr(8), shift, io
         integer :: knd, kdim, kpoly, kper, kord, knp, kpgh, knew, knt, kpght
         integer, allocatable :: itree(:), target(:)
         real(rk), allocatable :: fe(:,:,:), pe(:,:,:), centers(:,:), bsz(:)
-        real(rk) :: grad(1,2,1,1), hess(1,3,1,1)
+        real(rk) :: grad(1,2,np,1), hess(1,3,np,1)
         real(rk) :: delta, ee, targ(2,1), pt(1,1), gt(1,2,1), ht(1,3,1)
         real(rk) :: times(100), t0, t1, inner
         external boxfgt, boxfgt_target
@@ -94,22 +96,27 @@ contains
             error stop 'physical array shape mismatch'
         delta = 4.0_rk * (d * s)
         ee = eps
-        if (.not. ieee_is_finite(delta) .or. delta <= 0.0_rk) &
+        if (.not. ieee_is_finite(delta) .or. delta < tiny(delta)) &
             error stop 'unrepresentable Gaussian width'
 
         nb = o%nb
         nlev = o%nlev
         ltree = o%ltree
         iptr = o%iptr
-        allocate(fe(1, np, nb), pe(1, np, nb))
+        allocate(fe(1, np, nb), pe(1, np, nb), itree(ltree), centers(2,nb), bsz(0:nlev), stat=io)
+        if (io /= 0) error stop 'fixed heat workspace allocation failed'
         ! F77 may modify tree scratch and scalar arguments; pass copies only.
-        itree = o%itree
-        centers = o%centers
-        bsz = o%boxsize
+        itree = o%itree(1:ltree)
+        centers = o%centers(:,1:nb)
+        bsz = o%boxsize(0:nlev)
         call phys_to_ext(o, v, fe(1, :, :))
+        if (.not.all(ieee_is_finite(fe))) error stop 'nonfinite heat input'
+        shift = channel_shift(maxval(abs(fe)), .false., delta)
+        if (shift/=0) fe = scale(fe, shift)
 
         if (clipped) then
-            allocate(target(nb))
+            allocate(target(nb), stat=io)
+            if (io/=0) error stop "fixed heat target mask allocation failed"
             target = 0
             do b = 1, size(o%e_of_p)
                 e = o%e_of_p(b)
@@ -143,7 +150,11 @@ contains
         u = 0.0_rk
         do b = 1, size(o%e_of_p)
             e = o%e_of_p(b)
-            if (o%child(1, e) == 0) u(:, b) = pe(1, :, e) / (pi * delta)
+            if (o%child(1, e) == 0) then
+                u(:, b) = pe(1, :, e) / (pi * delta)
+                if (shift/=0) u(:, b)=scale(u(:, b),-shift)
+                if (.not.all(ieee_is_finite(u(:, b)))) error stop 'nonfinite heat output'
+            end if
         end do
         if (present(timing)) then
             timing%backend = inner

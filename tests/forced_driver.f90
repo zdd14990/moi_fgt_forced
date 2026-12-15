@@ -3,16 +3,18 @@ program forced_driver
     use moi_cheb, only: rk, pi, nq, snode
     use moi_tree, only: tree_nleaves, tree_valid
     use moi_adaptive, only: adaptive_heat, adaptive_stats, MOI_FULL, MOI_CLIP, &
-        UNIT_PERIODIC, ADAPTIVE_OK
+        UNIT_PERIODIC, ADAPTIVE_OK, ADAPTIVE_CAPACITY
     use forced_tree_ops, only: pfield, ops_init, field_uniform, field_build_adaptive, &
         field_lincomb, field_coarsen, field_error_grid, field_eval_pt
     use forced_wall_bl, only: bl_init, ierfc_vec, bl_moment_mu, bl_extract_wall_derivs_pt, &
         bl_slice, bl_extract_slice_fun, bl_compute_alpha, bl_set_legacy_window, eval_1d_per
-    use forced_heat_solver, only: solver_cfg, step_stats, METH_TRAP, METH_GL1, &
-        METH_SIMPSON, METH_GL2, METH_GL3, METH_EAM3, METH_EAM4, &
-        SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, SEMI_PC_EAM, apply_moi_fgt, &
-        step_single_quad, step_multistep_eam, fgt_history, &
-        build_source_field, solve_forced_linear, solve_forced_semilinear, set_legacy_timeslice
+    use forced_heat_solver, only: solver_cfg, step_stats, adapt_dt_cfg, dt_trace_entry, &
+        METH_TRAP, METH_GL1, METH_SIMPSON, METH_GL2, METH_GL3, METH_EAM3, METH_EAM4, &
+        SEMI_IMPLICIT_PT, SEMI_PC_AB_AM, SEMI_PC_EAM, apply_moi_fgt, apply_moi_fgt_pair, &
+        step_single_quad, step_multistep_eam, fgt_history, build_source_field, &
+        solve_forced_linear, solve_forced_semilinear, solve_forced_linear_varstep, &
+        solve_forced_semilinear_varstep, solve_forced_adaptive_dt, set_legacy_timeslice, &
+        DT_UNATTAINABLE, accum_stats, adams_weights_var, lagrange_extrap_weights
     use moi_tree, only: tree_new, tree_split, tree_leaf_at, box_nodes
     use iso_fortran_env, only: int64, real_kinds
     implicit none
@@ -28,15 +30,19 @@ program forced_driver
 
     character(len=64) :: cmd
     if (command_argument_count() < 1) then
-        write(*, '(a)') 'Usage: forced_driver <selftest|conv_modal|conv_spot|conv_pure_spot|' &
-            // 'conv_compat|conv_semi|bench_step|conv_asym2d|conv_fisher|bench_wall_corr|audit_probes>'
+        write(*, '(a)') 'Usage: forced_driver <selftest|check_limits|conv_modal|conv_spot|conv_pure_spot|' &
+            // 'conv_compat|conv_semi|bench_step|conv_asym2d|conv_fisher|bench_wall_corr|' &
+            // 'audit_probes|bench_varstep_adapt>'
         stop 1
     end if
     call get_command_argument(1, cmd)
 
     select case (trim(cmd))
     case ('selftest')
+        call check_limits()
         call run_selftest()
+    case ('check_limits')
+        call check_limits()
     case ('conv_modal')
         call run_conv_modal()
     case ('conv_spot')
@@ -57,6 +63,8 @@ program forced_driver
         call run_bench_wall_corr()
     case ('audit_probes')
         call run_audit_probes()
+    case ('bench_varstep_adapt')
+        call run_bench_varstep_adapt()
     case default
         write(*, '(a)') 'Unknown subcommand: ' // trim(cmd)
         stop 1
@@ -415,6 +423,338 @@ contains
         val = -4.0_rk + 0.0_rk * (x + z + t)
     end function neg_four_fun
 
+    real(rk) function compatible_mode(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = sin(2*pi*x) * sin(pi*z)
+    end function compatible_mode
+
+    subroutine check_limits()
+        type(pfield) :: f, mode, a, b
+        type(solver_cfg) :: cfg
+        type(step_stats) :: st, total
+        type(adapt_dt_cfg) :: dt
+        type(dt_trace_entry), allocatable :: trace(:)
+        integer :: status, nac, nrej
+        integer(int64) :: misses
+
+        call field_uniform(neg_four_fun, 0._rk, 2, f)
+        call field_uniform(compatible_mode, 0._rk, 4, mode)
+        cfg = solver_cfg(d=.7_rk, max_lev=3, extra_levels=1)
+        if (cfg%clamp_at_max_lev) error stop 'expected strict solver defaults'
+        call apply_moi_fgt(f, 1.e-5_rk, cfg, a, st, status)
+        if (status /= ADAPTIVE_CAPACITY .or. st%fgt_attempts /= 1 .or. st%fgt_retries /= 0) &
+            error stop 'single strict cap'
+        call apply_moi_fgt_pair(f, f, 1.e-5_rk, cfg, a, b, st, status)
+        if (status /= ADAPTIVE_CAPACITY .or. st%fgt_attempts /= 2 .or. st%fgt_clamped /= 0) &
+            error stop 'pair strict cap'
+        cfg%clamp_at_max_lev = .true.
+        cfg%extra_levels = 0
+        call apply_moi_fgt(f, 1.e-5_rk, cfg, a, st, status)
+        if (status /= 0 .or. st%fgt_retries /= 1 .or. st%fgt_clamped /= 1) error stop 'retry and clamp'
+        call accum_stats(total, st)
+
+        ! The FGT tail alone can miss a layer thinner than the wall-node gap.
+        st = step_stats()
+        cfg = solver_cfg(d=1._rk, max_lev=7, extra_levels=1)
+        call apply_moi_fgt(f, 1.e-8_rk, cfg, a, st, status)
+        if (status /= ADAPTIVE_CAPACITY .or. st%fgt_underresolved < 1 .or. st%fgt_retries /= 1) &
+            error stop 'missed thin wall layer'
+        misses = st%fgt_underresolved
+        call apply_moi_fgt_pair(mode, f, 1.e-8_rk, cfg, a, b, st, status)
+        if (status /= ADAPTIVE_CAPACITY .or. st%fgt_underresolved <= misses .or. st%fgt_retries /= 2) &
+            error stop 'second channel thin wall layer'
+        call apply_moi_fgt(mode, 1.e-8_rk, cfg, a, st, status)
+        if (status /= 0) error stop 'false positive compatible mode'
+        misses = total%fgt_underresolved + st%fgt_underresolved
+        call accum_stats(total, st)
+        if (total%fgt_clamped /= 1 .or. total%fgt_retries /= 1 + st%fgt_retries .or. &
+            total%fgt_underresolved /= misses) error stop 'FGT counter accumulation'
+
+        ! The kernel can now refine a wall miss all the way to the requested cap.
+        cfg%clamp_at_max_lev = .true.
+        st = step_stats()
+        call apply_moi_fgt(f, 1.e-8_rk, cfg, a, st, status)
+        if (status /= 0 .or. st%fgt_clamped /= 1 .or. st%fgt_underresolved < 1 .or. st%fgt_retries /= 1) &
+            error stop 'single thin wall clamp'
+        misses = st%fgt_underresolved
+        call apply_moi_fgt_pair(mode, f, 1.e-8_rk, cfg, a, b, st, status)
+        if (status /= 0 .or. st%fgt_clamped /= 2 .or. st%fgt_underresolved <= misses .or. st%fgt_retries /= 2) &
+            error stop 'pair thin wall clamp'
+
+        cfg%clamp_at_max_lev = .false.
+        cfg%d = .7_rk
+        dt = adapt_dt_cfg(atol=1.e-9_rk, rtol=1.e-9_rk, dt_init=.01_rk, dt_min=.01_rk, dt_max=.01_rk)
+        call solve_forced_adaptive_dt(zero_g_src, compatible_mode, .01_rk, METH_SIMPSON, cfg, dt, &
+                                      a, st, nac, nrej, trace, status)
+        if (status /= DT_UNATTAINABLE .or. nac /= 0 .or. nrej /= 1) error stop 'dt_min over tolerance'
+        if (trace(1)%accepted .or. trace(1)%r_n <= 1 .or. maxval(abs(a%val)) > 0) error stop 'rejected step committed'
+        if (.not. trace(1)%estimate_valid .or. trace(1)%status /= status .or. st%nleaf_out /= tree_nleaves(a%tr)) &
+            error stop 'lost rejected trial diagnostics'
+        call solve_forced_adaptive_dt(zero_g_src, compatible_mode, .011_rk, METH_SIMPSON, cfg, dt, &
+                                      a, st, nac, nrej, trace, status)
+        if (status /= DT_UNATTAINABLE .or. size(trace) /= 0) error stop 'impossible final time'
+        dt%atol = 1._rk
+        dt%dt_min = .004_rk
+        call solve_forced_adaptive_dt(zero_g_src, compatible_mode, .011_rk, METH_SIMPSON, cfg, dt, &
+                                      a, st, nac, nrej, trace, status)
+        if (status /= 0 .or. nac /= 2 .or. nrej /= 0) error stop 'feasible final time'
+        if (minval(trace%dt) < dt%dt_min .or. maxval(trace%dt) > dt%dt_max .or. &
+            abs(sum(trace%dt) - .011_rk) > 1.e-15_rk) error stop 'tail step bounds'
+        call check_solver_guards()
+        call check_history_and_failures()
+        call check_capped_reactions_and_seams()
+        write(*,'(a)') 'CHECK_FORCED_LIMITS_OK'
+    end subroutine check_limits
+
+    real(rk) function half_state(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = 0.5_rk + 0._rk*(x + z + t)
+    end function half_state
+
+    real(rk) function balancing_source(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = -0.25_rk + 0._rk*(x + z + t)
+    end function balancing_source
+
+    real(rk) function large_ramp(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = 3.2e32_rk*t + 0._rk*(x + z)
+    end function large_ramp
+
+    real(rk) function vertex_peak(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = exp(-((x - 0.5_rk)**2 + (z - 0.5_rk)**2) / 1.e-10_rk) + 0._rk*t
+    end function vertex_peak
+
+    real(rk) function off_grid_peak(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = exp(-((x - 0.319_rk)**2 + (z - 0.523_rk)**2) / 1.e-12_rk) + 0._rk*t
+    end function off_grid_peak
+
+    subroutine check_history_and_failures()
+        use forced_wall_bl, only: bl_hist
+        type(solver_cfg) :: cfg
+        type(pfield) :: empty, zero, u, v
+        type(fgt_history) :: hist
+        type(bl_hist) :: wall, trial
+        type(step_stats) :: st, last
+        type(dt_trace_entry), allocatable :: trace(:)
+        type(adapt_dt_cfg) :: ctl
+        real(rk) :: am(0:3), ab(4), w(2), ms, val
+        integer :: status, n_acc, n_rej, i
+        logical :: ok, has_ab
+
+        call adams_weights_var(2, 2.e-12_rk, 1.e-12_rk, 1, [0._rk], am, ab, has_ab, ok)
+        if (ok) error stop 'inconsistent short Adams step'
+        call adams_weights_var(2, 2.e-18_rk, 1.e-18_rk, 2, [1.e-18_rk,0._rk], am, ab, has_ab, ok)
+        if (.not. ok .or. .not. has_ab .or. maxval(abs(am(:1)-.5_rk)) > 1.e-14_rk) error stop 'small Adams step'
+        call lagrange_extrap_weights(2, 2.e-18_rk, [1.e-18_rk,0._rk], w, ok)
+        if (.not. ok .or. maxval(abs(w-[2._rk,-1._rk])) > 1.e-14_rk) error stop 'small Lagrange step'
+        call lagrange_extrap_weights(2, 1._rk, [0._rk,0._rk], w, ok)
+        if (ok) error stop 'duplicate extrapolation nodes'
+        ms = 0._rk
+        cfg = solver_cfg(max_lev=2)
+        call build_source_field(vertex_peak, 0._rk, cfg, u, ms, status)
+        if (status /= ADAPTIVE_CAPACITY) error stop 'unseen common vertex'
+        cfg%probes = reshape([.319_rk,.523_rk],[2,1])
+        call build_source_field(off_grid_peak, 0._rk, cfg, u, ms, status)
+        if (status /= ADAPTIVE_CAPACITY) error stop 'unseen supplied feature'
+
+        cfg = solver_cfg(uniform_lev=2, max_lev=2)
+        call field_uniform(zero_g_src, 0._rk, 2, zero)
+        call apply_moi_fgt(empty, .01_rk, cfg, u, st, status)
+        if (status == 0 .or. st%fgt_attempts /= 0) error stop 'empty FGT field'
+        call apply_moi_fgt_pair(zero, empty, .01_rk, cfg, u, v, st, status)
+        if (status == 0 .or. st%fgt_attempts /= 0) error stop 'empty FGT second channel'
+        call step_single_quad(zero, zero_g_src, 1._rk, spacing(1._rk), METH_SIMPSON, cfg, u, st, status)
+        if (status == 0 .or. st%fgt_attempts /= 0) error stop 'collapsed quadrature nodes'
+        hist%count = 1
+        call step_multistep_eam(zero, hist, zero_g_src, 0._rk, .125_rk, 2, cfg, u, st, status)
+        if (status == 0 .or. st%fgt_attempts /= 0) error stop 'unallocated history'
+        hist%f_old(1) = zero
+        do i = 1, 2
+            call set_legacy_timeslice(i == 2)
+            call step_multistep_eam(zero, hist, zero_g_src, 0._rk, .125_rk, 2, cfg, u, st, status, &
+                wall_hist=wall, commit_hist=.false., trial_wall_out=trial)
+            if (status /= 0 .or. wall%count /= 0 .or. hist%count /= 1 .or. trial%count /= 2) &
+                error stop 'uncommitted wall history'
+        end do
+        call set_legacy_timeslice(.false.)
+
+        ! An insufficient extension capacity cannot be fixed by reducing dt.
+        cfg%max_ext_boxes = 5
+        ctl = adapt_dt_cfg(dt_init=.01_rk, dt_max=.01_rk, dt_min=.001_rk)
+        call solve_forced_adaptive_dt(zero_g_src, zero_g_src, .02_rk, METH_SIMPSON, cfg, ctl, &
+            u, st, n_acc, n_rej, trace, status)
+        if (status /= ADAPTIVE_CAPACITY .or. n_acc /= 0 .or. n_rej /= 1) error stop 'spatial failure remapped'
+        if (size(trace) /= 1 .or. st%fgt_calls /= 0 .or. st%fgt_attempts /= 1) error stop 'preflight accounting'
+        if (trace(1)%estimate_valid .or. trace(1)%status /= status .or. st%nleaf_out /= tree_nleaves(u%tr)) &
+            error stop 'lost spatial failure diagnostics'
+
+        cfg = solver_cfg(route=UNIT_PERIODIC, wall_bl_corr=.false., eps_fgt=1.e-12_rk)
+        call solve_forced_semilinear(half_state, balancing_source, 1._rk, .25_rk, 1, 2, &
+            SEMI_IMPLICIT_PT, cfg, u, st, last, status)
+        if (status /= 0 .or. st%reaction_underresolved /= 0) error stop 'reaction cancellation'
+        if (abs(field_eval_pt(u,.5_rk,.5_rk)-.5_rk) > 1.e-9_rk) error stop 'nonzero equilibrium'
+        call solve_forced_semilinear(zero_g_src, large_ramp, 8.e-31_rk, .25_rk, 1, 2, &
+            SEMI_IMPLICIT_PT, cfg, u, st, last, status)
+        if (status /= 0) error stop 'small coefficient solve'
+        val = field_eval_pt(u,.5_rk,.5_rk) / 1.e31_rk
+        if (abs(val * (1._rk + val) - 1._rk) > 1.e-11_rk) error stop 'large RHS dropped nonlinear term'
+    end subroutine check_history_and_failures
+
+    real(rk) function repeated_t4(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk) :: xi
+        xi = 2._rk*modulo(4._rk*z,1._rk)-1._rk
+        val = 4._rk*xi**2*(1._rk-xi**2)
+    end function repeated_t4
+
+    real(rk) function ramp_t4(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = t*repeated_t4(x,z,t)
+    end function ramp_t4
+
+    real(rk) function odd_wall_ramp(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk) :: xi
+        xi = 2._rk*modulo(4._rk*x,1._rk)-1._rk
+        val = t*xi*(1._rk-xi**2)**3
+    end function odd_wall_ramp
+
+    real(rk) function bottom_strip(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk) :: a
+        a = min(1._rk,8._rk*z)
+        val = (a*(1._rk-a))**2
+    end function bottom_strip
+
+    subroutine check_capped_reactions_and_seams()
+        type(pfield) :: a, b
+        type(solver_cfg) :: cfg
+        type(step_stats) :: total, last
+        real(rk) :: ms, am(0:3), ab(4), times(3)
+        integer :: status, lev
+        logical :: has_ab, ok
+
+        times = [3._rk,2._rk,1._rk]
+        call adams_weights_var(4, 4._rk, 1._rk, 3, times(:2), am, ab, has_ab, ok)
+        if (ok .or. has_ab) error stop 'short AM history accepted'
+        call adams_weights_var(4, 4._rk, 1._rk, 3, times, am, ab, has_ab, ok)
+        if (.not. ok .or. has_ab) error stop 'valid AM-only history rejected'
+
+        ! The degree-four state is resolved, but its logistic product aliases to
+        ! a constant at all eight roots. Reject before committing the history.
+        do lev = 0, 2, 2
+            cfg = solver_cfg(max_lev=2, uniform_lev=lev, tol_tree=1.e-8_rk, wall_bl_corr=.false.)
+            if (lev > 0) cfg%tol_tree = 0._rk  ! fixed mesh uses eps_fgt for alias checks
+            call solve_forced_semilinear(repeated_t4, zero_g_src, 1._rk, .2_rk, 1, 2, &
+                SEMI_IMPLICIT_PT, cfg, a, total, last, status)
+            if (status /= ADAPTIVE_CAPACITY .or. total%reaction_underresolved /= 1 .or. &
+                total%fgt_calls /= 0) error stop 'capped explicit reaction'
+
+            ! Here the first nonzero field is the right endpoint of the implicit solve.
+            call solve_forced_semilinear(zero_g_src, ramp_t4, 1._rk, .2_rk, 1, 2, &
+                SEMI_IMPLICIT_PT, cfg, a, total, last, status)
+            if (status /= ADAPTIVE_CAPACITY .or. total%reaction_underresolved /= 1 .or. &
+                last%reaction_underresolved /= 1) error stop 'capped implicit reaction'
+            cfg%clamp_at_max_lev = .true.
+            call solve_forced_semilinear(zero_g_src, ramp_t4, 1._rk, .2_rk, 1, 2, &
+                SEMI_IMPLICIT_PT, cfg, a, total, last, status)
+            if (status /= 0 .or. total%reaction_underresolved < 2) error stop 'unreported reaction clamp'
+        end do
+
+        cfg = solver_cfg(max_lev=2, d=1.e-8_rk, tol_tree=1.e-8_rk, eps_fgt=1.e-8_rk)
+        call solve_forced_linear(zero_g_src, odd_wall_ramp, .01_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status /= ADAPTIVE_CAPACITY .or. total%wall_underresolved /= 1) error stop 'odd thin wall layer'
+
+        ! Resolving only the lower strip requires balancing the top row across z=0.
+        ms = 0._rk
+        cfg = solver_cfg(min_lev=1, max_lev=3, route=UNIT_PERIODIC, wall_bl_corr=.false., tol_tree=1.e-8_rk)
+        call build_source_field(bottom_strip, 0._rk, cfg, a, ms, status)
+        if (status /= 0) error stop 'periodic strip build'
+        if (.not. tree_valid(a%tr, periodic_z=.true.)) error stop 'periodic source balance'
+        call field_coarsen(a, cfg%tol_tree, cfg%min_lev, b, status, periodic_z=.true.)
+        if (status /= 0) error stop 'periodic strip coarsening'
+        if (.not. tree_valid(b%tr, periodic_z=.true.)) error stop 'periodic coarsening balance'
+    end subroutine check_capped_reactions_and_seams
+
+    real(rk) function ramp_source(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        val = t + 0.0_rk * (x + z)
+    end function ramp_source
+
+    subroutine check_solver_guards()
+        type(pfield) :: a, b
+        type(solver_cfg) :: cfg
+        type(step_stats) :: total, last, total_v, last_v
+        integer :: status, k, order, n
+        real(rk) :: ms, dt(5)
+
+        ms = 0.0_rk
+        cfg = solver_cfg(route=UNIT_PERIODIC)
+        call solve_forced_linear(compat_u0, ramp_source, 0.125_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status == 0 .or. total%fgt_calls /= 0) error stop 'mixed periodic and Dirichlet boundaries'
+        cfg%wall_bl_corr = .false.
+        call build_source_field(compat_u0, 0._rk, cfg, a, ms, status)
+        if (status /= 0) error stop 'periodic setup without wall correction'
+
+        cfg = solver_cfg(max_lev=18, uniform_lev=14)
+        call build_source_field(compat_u0, 0._rk, cfg, a, ms, status)
+        if (status == 0 .or. allocated(a%val)) error stop 'unsupported uniform level'
+        call field_uniform(compat_u0, 0._rk, 15, a, status)
+        if (status == 0 .or. allocated(a%val)) error stop 'overflowing uniform level'
+        cfg = solver_cfg(uniform_lev=2, max_phys_boxes=20)
+        call build_source_field(compat_u0, 0._rk, cfg, a, ms, status)
+        if (status /= ADAPTIVE_CAPACITY .or. allocated(a%val)) error stop 'uniform capacity'
+        cfg%max_phys_boxes = 21
+        call build_source_field(compat_u0, 0._rk, cfg, a, ms, status)
+        if (status /= 0 .or. a%tr%nbox /= 21) error stop 'exact uniform capacity'
+        cfg%tol_tree = 0.0_rk
+        call solve_forced_linear(compat_u0, ramp_source, 1.e-4_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status == 0 .or. total%fgt_calls /= 0) error stop 'wall resolution check disabled'
+
+        cfg = solver_cfg(max_lev=2, tol_tree=1.e-12_rk)
+        call solve_forced_linear(compatible_mode, zero_g_src, 0.125_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status /= ADAPTIVE_CAPACITY .or. total%source_underresolved /= 1) error stop 'strict source cap'
+        cfg%clamp_at_max_lev = .true.
+        call build_source_field(compatible_mode, 0._rk, cfg, a, ms, status, total%source_underresolved)
+        if (status /= 0 .or. total%source_underresolved /= 2) error stop 'reported source clamp'
+
+        ! The propagated left endpoint is exactly zero. Only the wall correction
+        ! for the time-dependent right endpoint can produce a thin layer.
+        cfg = solver_cfg(max_lev=2, uniform_lev=2, tol_tree=1.e-8_rk, eps_fgt=1.e-8_rk)
+        call solve_forced_linear(compat_u0, ramp_source, 1.e-4_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status /= ADAPTIVE_CAPACITY .or. total%wall_underresolved /= 1) error stop 'strict wall cap'
+        cfg%clamp_at_max_lev = .true.
+        call solve_forced_linear(compat_u0, ramp_source, 1.e-4_rk, 1, METH_TRAP, cfg, a, total, last, status)
+        if (status /= 0 .or. total%wall_underresolved /= 1) error stop 'reported wall clamp'
+
+        ! A = gamma * dt / 2 is exactly 1 or 2, with and without wall corrections.
+        cfg = solver_cfg()
+        do k = 1, 4
+            cfg%wall_bl_corr = k <= 2
+            call solve_forced_semilinear(compat_u0, zero_g_src, 16._rk * (1 + mod(k-1,2)), 0.125_rk, 1, &
+                2, SEMI_IMPLICIT_PT, cfg, a, total, last, status)
+            if (status /= 0) error stop 'zero AM2 solve'
+            if (maxval(abs(a%val)) > 0._rk) error stop 'zero AM2 equilibrium'
+        end do
+
+        cfg = solver_cfg(eps_fgt=1.e-7_rk, tol_tree=1.e-7_rk, extra_levels=5, wall_bl_corr=.false.)
+        dt = 0.03125_rk
+        do order = 2, 4, 2
+            n = order + 1
+            call solve_forced_semilinear(compat_u0, audit_branch_g, 1._rk, n*dt(1), n, &
+                order, SEMI_PC_AB_AM, cfg, a, total, last, status)
+            if (status /= 0 .or. last%fgt_calls /= order) error stop 'fixed AB-AM call count'
+            call solve_forced_semilinear_varstep(compat_u0, audit_branch_g, 1._rk, n, dt(:n), &
+                order, SEMI_PC_AB_AM, cfg, b, total_v, last_v, status)
+            if (status /= 0 .or. last_v%fgt_calls /= order) error stop 'variable AB-AM call count'
+            if (total%fgt_calls /= total_v%fgt_calls .or. a%tr%nbox /= b%tr%nbox) error stop 'AB-AM work'
+            if (maxval(abs(a%val - b%val)) > 1.e-13_rk) error stop 'AB-AM state mismatch'
+        end do
+    end subroutine check_solver_guards
+
     ! =========================================================================
     ! Binary dump helper for quadtree mesh + field visualization
     ! =========================================================================
@@ -649,9 +989,9 @@ contains
         cfg%eps_fgt = 1.0e-12_rk
         cfg%tol_tree = 1.0e-13_rk
         cfg%uniform_lev = 0
-        cfg%min_lev = 3
-        cfg%max_lev = 8
-        cfg%extra_levels = 3
+        cfg%min_lev = 4
+        cfg%max_lev = 10
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = .true.
@@ -707,6 +1047,24 @@ contains
             ' spot_lev_x=', sl%lev_x, ' spot_c2_rel=', c2_err
         if (c4_err > 1.0e-8_rk .or. sl%lev_x < 9 .or. c2_err > 1.0e-8_rk) stop 57
 
+        block
+            use forced_wall_bl, only: bl_hist, bl_hist_insert, bl_hist_find_slice
+            type(bl_hist) :: hist
+            type(bl_slice) :: saved
+            real(rk), allocatable :: alpha(:,:,:,:)
+            logical :: found
+            integer :: level
+            ! Exact wall derivatives of z^4(1-z)^4 through order four.
+            sl%c=0; sl%c(:,2,:)=24; sl%k_max=2; sl%tau=0
+            call bl_hist_insert(hist,sl)
+            sl%tau=1.e-14_rk
+            call bl_hist_insert(hist,sl)
+            call bl_hist_find_slice(hist,0._rk,2,0,found,saved)
+            if (.not.found.or.saved%tau/=0.or.hist%count/=2) error stop 'distinct wall times'
+            call bl_compute_alpha(2,hist%sl(1:2),sl%tau,1._rk,sl%tau,2,level,alpha)
+            if (.not.all(abs(alpha(:,2,0,:)-24)<1.e-10_rk)) error stop 'first nonzero fourth derivative'
+            print '(a)', 'WALL_CACHE_AND_LEADING_C4_OK'
+        end block
         ! (C) Semilinear Chebyshev-root aliasing & physical-branch Newton guard
         cfg%d = 0.02_rk
         cfg%eps_fgt = 1.0e-11_rk
@@ -733,6 +1091,8 @@ contains
         cfg%d = 0.02_rk
         cfg%min_lev = 3
         cfg%max_lev = 5
+        ! Isolate the nonzero positive-Jacobian root from the iterated wall correction.
+        cfg%wall_bl_corr = .false.
         call solve_forced_semilinear(compat_u0, audit_branch_g, 24.0_rk, 0.10_rk, 1, &
             2, SEMI_IMPLICIT_PT, cfg, u_co, tot_st, step_st, status)
         if (status /= 0) stop 60
@@ -809,6 +1169,7 @@ contains
         cfg_cap%eps_fgt = 1.0e-12_rk
         cfg_cap%min_lev = 2
         cfg_cap%max_lev = 3
+        cfg_cap%clamp_at_max_lev = .true.
         cfg_cap%extra_levels = 1
         call field_uniform(modal_u_ex, 0.0_rk, 3, f_cap)
         tot_st = step_stats()
@@ -849,8 +1210,151 @@ contains
                 ' steady_calls=', step_st%fgt_calls, ' err_inf=', e_inf, ' wall=', w_res
             if (e_inf > 5.0e-11_rk .or. w_res > 5.0e-12_rk) stop 8
         end do
+        call selftest_varstep_and_adapt()
         write(*, '(a)') 'SELFTEST_PASS'
     end subroutine run_selftest
+
+    subroutine make_osc_dt_seq(n_steps, t_final, amp, dt_seq)
+        integer, intent(in) :: n_steps
+        real(rk), intent(in) :: t_final, amp
+        real(rk), intent(out) :: dt_seq(n_steps)
+        integer :: k
+        real(rk) :: s_tot, xi
+        do k = 1, n_steps
+            xi = (real(k, rk) - 0.5_rk) / real(n_steps, rk)
+            dt_seq(k) = 1.0_rk + amp * sin(2.0_rk * pi * xi) &
+                + 0.4_rk * amp * cos(4.0_rk * pi * xi)
+        end do
+        s_tot = sum(dt_seq)
+        dt_seq = dt_seq * (t_final / s_tot)
+    end subroutine make_osc_dt_seq
+
+    subroutine selftest_varstep_and_adapt()
+        type(solver_cfg) :: cfg
+        type(adapt_dt_cfg) :: dt_cfg
+        type(dt_trace_entry), allocatable :: trace(:)
+        type(pfield) :: u_end
+        type(step_stats) :: tot_st, step_st
+        real(rk) :: dt_poly(5), dt_12(12), dt_24(24), dt_16(16), dt_32(32)
+        real(rk) :: e_inf, e_l2, w_res, s_res, e_c, e_f, ord3, ord4, ord_semi, dt_min_u, dt_max_u
+        real(rk) :: d_save
+        integer :: case_save, status, n_acc, n_rej, k
+
+        d_save = g_d
+        case_save = g_compat_case
+
+        ! 1) Variable-step polynomial-in-tau Duhamel exactness (step ratios up to 3.67x).
+        g_d = 0.2_rk
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%min_lev = 4
+        cfg%max_lev = 6
+        dt_poly = [0.015_rk, 0.055_rk, 0.025_rk, 0.065_rk, 0.040_rk]
+
+        g_poly_deg = 2
+        call solve_forced_linear_varstep(poly_u_ex, poly_f_src, 5, dt_poly, METH_EAM3, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0) stop 81
+        call field_error_grid(u_end, poly_u_ex, 0.20_rk, 81, 81, e_inf, e_l2, w_res, s_res)
+        if (e_inf > 5.0e-11_rk .or. w_res > 5.0e-12_rk) stop 82
+
+        g_poly_deg = 3
+        call solve_forced_linear_varstep(poly_u_ex, poly_f_src, 5, dt_poly, METH_EAM4, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0) stop 83
+        call field_error_grid(u_end, poly_u_ex, 0.20_rk, 81, 81, e_inf, e_l2, w_res, s_res)
+        if (e_inf > 5.0e-11_rk .or. w_res > 5.0e-12_rk) stop 84
+        write(*, '(a,es10.3,a,es10.3)') 'VARSTEP_POLY_EXACT_OK err_inf=', e_inf, ' wall=', w_res
+
+        ! 2) Variable-step oscillatory grid convergence under incompatible wall k_0 = 0 (case 3).
+        g_d = 0.05_rk
+        g_compat_case = 3
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%min_lev = 4
+        cfg%max_lev = 10
+        cfg%extra_levels = 6
+        call make_osc_dt_seq(12, 0.16_rk, 0.45_rk, dt_12)
+        call make_osc_dt_seq(24, 0.16_rk, 0.45_rk, dt_24)
+
+        call solve_forced_linear_varstep(compat_u0, compat_f_src, 12, dt_12, METH_EAM3, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 2) stop 85
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_c, e_l2, w_res, s_res)
+        call solve_forced_linear_varstep(compat_u0, compat_f_src, 24, dt_24, METH_EAM3, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 2) stop 86
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_f, e_l2, w_res, s_res)
+        ord3 = log(e_c / e_f) / log(2.0_rk)
+
+        call solve_forced_linear_varstep(compat_u0, compat_f_src, 12, dt_12, METH_EAM4, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 3) stop 87
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_c, e_l2, w_res, s_res)
+        call solve_forced_linear_varstep(compat_u0, compat_f_src, 24, dt_24, METH_EAM4, &
+            cfg, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 3) stop 88
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_f, e_l2, w_res, s_res)
+        ord4 = log(e_c / e_f) / log(2.0_rk)
+        if (ord3 < 2.80_rk .or. ord4 < 3.75_rk .or. w_res > 5.0e-12_rk) stop 89
+
+        ! 3) Variable-step semilinear EAB4-EAM4 (batched nd=2 -> 4 FGT/steady step) under g|_w /= 0.
+        cfg%min_lev = 4
+        cfg%max_lev = 10
+        cfg%extra_levels = 6
+        call make_osc_dt_seq(16, 0.16_rk, 0.45_rk, dt_16)
+        call make_osc_dt_seq(32, 0.16_rk, 0.45_rk, dt_32)
+        call solve_forced_semilinear_varstep(audit_p1d_u0_only, audit_p1d_g_src, g_gamma, &
+            16, dt_16, 4, SEMI_PC_AB_AM, cfg, u_end, tot_st, step_st, status)
+        if (status /= 0 .or. step_st%fgt_calls /= 4) stop 90
+        call field_error_grid(u_end, audit_p1d_u_ex, 0.16_rk, 65, 129, e_c, e_l2, w_res, s_res)
+        call solve_forced_semilinear_varstep(audit_p1d_u0_only, audit_p1d_g_src, g_gamma, &
+            32, dt_32, 4, SEMI_PC_AB_AM, cfg, u_end, tot_st, step_st, status)
+        if (status /= 0) stop 91
+        call field_error_grid(u_end, audit_p1d_u_ex, 0.16_rk, 65, 129, e_f, e_l2, w_res, s_res)
+        ord_semi = log(e_c / e_f) / log(2.0_rk)
+        write(*, '(a,f6.3,a,f6.3,a,f6.3)') 'VARSTEP_COMPAT_OK ord_eam3=', ord3, &
+            ' ord_eam4=', ord4, ' ord_semi_pc4=', ord_semi
+        if (ord_semi < 3.75_rk .or. w_res > 5.0e-12_rk) stop 92
+
+        ! 4) Embedded adaptive-dt controller with variable-step EAM4 (3 FGT/attempt) under k_0 = 0.
+        cfg%min_lev = 4
+        cfg%max_lev = 10
+        cfg%extra_levels = 6
+        dt_cfg = adapt_dt_cfg(atol=1.0e-4_rk, rtol=1.0e-4_rk, dt_init=0.025_rk, &
+            dt_min=1.0e-4_rk, dt_max=0.05_rk, max_steps=512)
+        call solve_forced_adaptive_dt(compat_u0, compat_f_src, 0.16_rk, METH_EAM4, &
+            cfg, dt_cfg, u_end, tot_st, n_acc, n_rej, trace, status)
+        if (status /= 0 .or. n_acc < 3) stop 93
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_c, e_l2, w_res, s_res)
+
+        dt_cfg%atol = 1.0e-6_rk
+        dt_cfg%rtol = 1.0e-6_rk
+        dt_cfg%dt_init = 0.015_rk
+        call solve_forced_adaptive_dt(compat_u0, compat_f_src, 0.16_rk, METH_EAM4, &
+            cfg, dt_cfg, u_end, tot_st, n_acc, n_rej, trace, status)
+        if (status /= 0 .or. n_acc < 5) stop 94
+        call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 257, e_f, e_l2, w_res, s_res)
+        dt_min_u = huge(1.0_rk)
+        dt_max_u = 0.0_rk
+        do k = 1, size(trace)
+            if (trace(k)%accepted) then
+                dt_min_u = min(dt_min_u, trace(k)%dt)
+                dt_max_u = max(dt_max_u, trace(k)%dt)
+            end if
+        end do
+        write(*, '(a,i0,a,i0,a,es10.3,a,es10.3,a,es10.3,a,es10.3)') 'ADAPT_DT_EAM4_OK acc=', &
+            n_acc, ' rej=', n_rej, ' err_1e-4=', e_c, ' err_1e-6=', e_f, &
+            ' dt_min=', dt_min_u, ' dt_max=', dt_max_u
+        if (e_f >= 0.10_rk * e_c .or. e_f > 5.0e-6_rk .or. w_res > 5.0e-12_rk) stop 95
+
+        g_d = d_save
+        g_compat_case = case_save
+    end subroutine selftest_varstep_and_adapt
 
     ! =========================================================================
     ! Subcommand 2: conv_modal <method_id> <n_steps> <eps_fgt> <merge_int>
@@ -875,8 +1379,8 @@ contains
         cfg%eps_fgt = eps_fgt
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%min_lev = 3
-        cfg%max_lev = 7
-        cfg%extra_levels = 1
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%merge_un = (merge_i /= 0)
 
         call solve_forced_linear(modal_u_ex, modal_f_src, t_final, n_steps, method, cfg, &
@@ -916,10 +1420,17 @@ contains
         cfg%eps_fgt = eps_fgt
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%min_lev = 2
-        cfg%max_lev = 7
-        cfg%extra_levels = 2
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
+        ! Long EAM4 lags on the coarsest grid broaden the wall corrections.
+        if (method == METH_EAM4 .and. n_steps == 8) then
+            cfg%min_lev = 4
+            cfg%max_lev = 12
+            cfg%max_phys_boxes = 131072
+            cfg%max_ext_boxes = 524288
+        end if
 
         if (len_trim(dump_pref) > 0 .and. mod(n_steps, 2) == 0) then
             dummy_ms = 0.0_rk
@@ -934,7 +1445,11 @@ contains
 
         call solve_forced_linear(spot_u_ex, spot_f_src, t_final, n_steps, method, cfg, &
             u_end, tot_st, step_st, status)
-        if (status /= 0) stop 12
+        if (status /= 0) then
+            write(*,'(*(g0,:,","))') 'SPOT_FAIL', method, n_steps, status, tot_st%fgt_calls, &
+                tot_st%fgt_underresolved, tot_st%wall_underresolved
+            stop 12
+        end if
         if (len_trim(dump_pref) > 0) then
             call dump_pfield(trim(dump_pref) // '_tend.bin', u_end)
         end if
@@ -971,8 +1486,8 @@ contains
         cfg%eps_fgt = eps_fgt
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%min_lev = 2
-        cfg%max_lev = 7
-        cfg%extra_levels = 2
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
 
@@ -1022,8 +1537,9 @@ contains
         cfg%eps_fgt = eps_fgt
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%min_lev = merge(2, 4, g_compat_case == 1)
-        cfg%max_lev = 7
-        cfg%extra_levels = 3
+        if (g_compat_case == 3 .and. n_steps >= 64) cfg%min_lev = 5
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = (wall_corr_i /= 0)
 
@@ -1079,8 +1595,8 @@ contains
         cfg%eps_fgt = eps_fgt
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%min_lev = 3
-        cfg%max_lev = 7
-        cfg%extra_levels = 1
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
 
         call solve_forced_semilinear(semi_u0_only, semi_g_src, g_gamma, t_final, n_steps, &
             order_s, semi_mode, cfg, u_end, tot_st, step_st, status)
@@ -1128,15 +1644,18 @@ contains
             cfg%d = g_d
             cfg%uniform_lev = ulev
             cfg%min_lev = ulev
-            cfg%max_lev = ulev + 2
-            cfg%extra_levels = 2
+            cfg%max_lev = 12
+            cfg%extra_levels = 6
             cfg%coarsen_step = .false.
             dummy_ms = 0.0_rk
             call build_source_field(bench_u_ex, tn, cfg, u_in, dummy_ms, status)
+            if (status /= 0) error stop 'forced benchmark setup or step failed'
             call build_source_field(bench_f_src, tn, cfg, f_tn, dummy_ms, status)
+            if (status /= 0) error stop 'forced benchmark setup or step failed'
             do k = 1, 3
                 call build_source_field(bench_f_src, tn - real(k - 1, rk) * dt, cfg, &
                     hist_in%f_old(k), dummy_ms, status)
+                    if (status /= 0) error stop 'forced benchmark setup or step failed'
                 hist_in%t_old(k) = tn - real(k - 1, rk) * dt
             end do
             hist_in%count = 3
@@ -1147,15 +1666,18 @@ contains
             cfg%d = g_d
             cfg%uniform_lev = 0
             cfg%min_lev = 2
-            cfg%max_lev = 7
-            cfg%extra_levels = 2
+            cfg%max_lev = 12
+            cfg%extra_levels = 6
             cfg%coarsen_step = .true.
             dummy_ms = 0.0_rk
             call build_source_field(spot_u_ex, tn, cfg, u_in, dummy_ms, status)
+            if (status /= 0) error stop 'forced benchmark setup or step failed'
             call build_source_field(spot_f_src, tn, cfg, f_tn, dummy_ms, status)
+            if (status /= 0) error stop 'forced benchmark setup or step failed'
             do k = 1, 3
                 call build_source_field(spot_f_src, tn - real(k - 1, rk) * dt, cfg, &
                     hist_in%f_old(k), dummy_ms, status)
+                    if (status /= 0) error stop 'forced benchmark setup or step failed'
                 hist_in%t_old(k) = tn - real(k - 1, rk) * dt
             end do
             hist_in%count = 3
@@ -1284,8 +1806,8 @@ contains
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%uniform_lev = 0
         cfg%min_lev = 2
-        cfg%max_lev = 7
-        cfg%extra_levels = 3
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = (wall_corr_i /= 0)
@@ -1331,8 +1853,8 @@ contains
         cfg%tol_tree = max(1.0e-13_rk, 0.1_rk * eps_fgt)
         cfg%uniform_lev = 0
         cfg%min_lev = 3
-        cfg%max_lev = 7
-        cfg%extra_levels = 2
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = (wall_corr_i /= 0)
@@ -1383,14 +1905,14 @@ contains
         if (case_tag == 1) then
             cfg_on%uniform_lev = 5
             cfg_on%min_lev = 5
-            cfg_on%max_lev = 7
-            cfg_on%extra_levels = 2
+            cfg_on%max_lev = 12
+            cfg_on%extra_levels = 6
             cfg_on%coarsen_step = .false.
         else
             cfg_on%uniform_lev = 0
             cfg_on%min_lev = 3
-            cfg_on%max_lev = 7
-            cfg_on%extra_levels = 2
+            cfg_on%max_lev = 12
+            cfg_on%extra_levels = 6
             cfg_on%coarsen_step = .true.
         end if
         cfg_on%wall_bl_corr = .true.
@@ -1399,10 +1921,13 @@ contains
 
         dummy_ms = 0.0_rk
         call build_source_field(asym2d_f_src, tn, cfg_on, u_in, dummy_ms, status)
+        if (status /= 0) error stop 'forced benchmark setup or step failed'
         call build_source_field(asym2d_f_src, tn, cfg_on, f_tn, dummy_ms, status)
+        if (status /= 0) error stop 'forced benchmark setup or step failed'
         do k = 1, 3
             call build_source_field(asym2d_f_src, tn - real(k - 1, rk) * dt, cfg_on, &
                 hist_in%f_old(k), dummy_ms, status)
+                if (status /= 0) error stop 'forced benchmark setup or step failed'
             hist_in%t_old(k) = tn - real(k - 1, rk) * dt
         end do
         hist_in%count = 3
@@ -1535,7 +2060,8 @@ contains
         real(rk) :: ec0, ec2, ec4, ea01, ea11, sp_c0, sp_c2, e_004, e_002
         integer :: m_ids_a(4), m_ids_b(3), ns_b(4), ns_c(4), ns_d(4), ns_w(4)
         character(len=10) :: m_nms_a(4), m_nms_b(3)
-        character(len=32) :: only_tag
+        character(len=32) :: only_tag, selector
+        integer :: part_mode, part_method, part_steps
         integer :: status, im, idt, istep, n_steps, mode_leg, r, b, i, ix, nbx, lx_out, nl_002
 
         call get_command_argument(2, out_dir)
@@ -1543,7 +2069,48 @@ contains
         if (command_argument_count() >= 3) call get_command_argument(3, only_tag)
         call ops_init()
         ns_b = [4, 8, 16, 32]
-        if (trim(only_tag) == 'hiwave') goto 200
+        ! Allow an interrupted audit to resume one independent solve at a time.
+        part_mode = -1
+        part_method = 0
+        part_steps = 0
+        select case (trim(only_tag))
+        case ('p1b', 'p1c')
+            if (only_tag == 'p1c' .and. command_argument_count() == 3) then
+                part_method = 0
+            else
+                if (command_argument_count() /= 6) error stop 'p1b/p1c requires mode, method and steps'
+                call get_command_argument(4, selector); read(selector, *) part_mode
+                call get_command_argument(5, selector); read(selector, *) part_method
+                call get_command_argument(6, selector); read(selector, *) part_steps
+                if (part_mode < 0 .or. part_mode > 1 .or. part_method < 1 .or. part_method > 3) &
+                    error stop 'invalid mode or method'
+                if (only_tag == 'p1b' .and. .not. any(ns_b == part_steps)) error stop 'invalid p1b steps'
+                if (only_tag == 'p1c' .and. .not. any(ns_b == 2*part_steps)) error stop 'invalid p1c steps'
+            end if
+        case ('p1d')
+            goto 100
+        case ('p2a')
+            goto 150
+        case ('hiwave')
+            if (command_argument_count() /= 3) then
+                if (command_argument_count() /= 5) error stop 'hiwave requires method and steps'
+                call get_command_argument(4, selector); read(selector, *) part_method
+                call get_command_argument(5, selector); read(selector, *) part_steps
+                if (part_method < 1 .or. part_method > 2 .or. .not. any(ns_b == part_steps)) &
+                    error stop 'invalid hiwave selector'
+            end if
+            goto 200
+        case ('p2c')
+            goto 250
+        case ('p3')
+            goto 275
+        case ('p4')
+            goto 350
+        case ('', 'p1a', 'p1_pre', 'p1_p3')
+            continue
+        case default
+            error stop 'unknown audit selector'
+        end select
 
         ! --- Probe 1A: Standalone step_single_quad local error (Case 3, d=0.01) ---
         g_d = 0.01_rk
@@ -1553,11 +2120,11 @@ contains
         cfg%eps_fgt = 1.0e-12_rk
         cfg%tol_tree = 1.0e-13_rk
         cfg%uniform_lev = 0
-        cfg%min_lev = 4
-        cfg%max_lev = 7
-        cfg%extra_levels = 3
-        cfg%max_phys_boxes = 32768
-        cfg%max_ext_boxes = 131072
+        cfg%min_lev = 5
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+        cfg%max_phys_boxes = 65536
+        cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = .true.
         dummy_ms = 0.0_rk
         call build_source_field(compat_u0, 0.0_rk, cfg, u0_f, dummy_ms, status)
@@ -1572,8 +2139,10 @@ contains
         ns_c = [2, 4, 8, 16]
 
         do mode_leg = 1, merge(1, 0, trim(only_tag) == 'p1_pre'), -1
+            if (part_mode >= 0 .and. mode_leg /= part_mode) cycle
             call set_legacy_timeslice(mode_leg == 1)
             do im = 1, 4
+                if (only_tag == 'p1b' .or. only_tag == 'p1c') cycle
                 do idt = 1, 4
                     dt = dts_a(idt)
                     call step_single_quad(u0_f, compat_f_src, 0.0_rk, dt, m_ids_a(im), cfg, &
@@ -1588,7 +2157,17 @@ contains
             ! --- Probe 1B: Chained standalone step_single_quad without wall_hist (T=0.16, d=0.01) ---
             do im = 1, 3
                 do idt = 1, 4
+                    if (only_tag == 'p1a' .or. only_tag == 'p1c') cycle
                     n_steps = ns_b(idt)
+                    if (part_method > 0 .and. (im /= part_method .or. n_steps /= part_steps)) cycle
+                    cfg%max_phys_boxes = 65536
+                    cfg%max_ext_boxes = 262144
+                    cfg%max_lev = 12
+                    if ((im >= 2 .and. n_steps == 32) .or. (im == 3 .and. n_steps == 16)) then
+                        cfg%max_phys_boxes = 131072
+                        cfg%max_ext_boxes = 524288
+                        cfg%max_lev = 14
+                    end if
                     dt = 0.16_rk / real(n_steps, rk)
                     u_cur = u0_f
                     tot_st = step_stats()
@@ -1596,7 +2175,11 @@ contains
                         t_cur = real(istep - 1, rk) * dt
                         call step_single_quad(u_cur, compat_f_src, t_cur, dt, m_ids_b(im), cfg, &
                             u_nxt, st, status)
-                        if (status /= 0) stop 72
+                        if (status /= 0) then
+                            write(*,'(*(g0,:,","))') 'P1B_FAIL', mode_leg, im, n_steps, istep, status, &
+                                st%fgt_calls, st%fgt_underresolved, st%wall_underresolved
+                            stop 72
+                        end if
                         tot_st%fgt_calls = tot_st%fgt_calls + st%fgt_calls
                         u_cur = u_nxt
                     end do
@@ -1609,11 +2192,25 @@ contains
             ! --- Probe 1C: solve_forced_linear with wall_hist (T=0.16, d=0.01) ---
             do im = 1, 3
                 do idt = 1, 4
+                    if (only_tag == 'p1a' .or. only_tag == 'p1b') cycle
+                    cfg%max_phys_boxes = 65536
+                    cfg%max_ext_boxes = 262144
+                    cfg%max_lev = 12
                     n_steps = ns_c(idt)
+                    if (part_method > 0 .and. (im /= part_method .or. n_steps /= part_steps)) cycle
+                    if (im == 3 .and. n_steps == 16) then
+                        cfg%max_phys_boxes = 131072
+                        cfg%max_ext_boxes = 524288
+                        cfg%max_lev = 14
+                    end if
                     dt = 0.16_rk / real(n_steps, rk)
                     call solve_forced_linear(compat_u0, compat_f_src, 0.16_rk, n_steps, &
                         m_ids_b(im), cfg, u_end, tot_st, step_st, status)
-                    if (status /= 0) stop 73
+                    if (status /= 0) then
+                        write(*,'(*(g0,:,","))') 'P1C_FAIL', mode_leg, im, n_steps, status, tot_st%fgt_calls, &
+                            tot_st%fgt_underresolved, tot_st%wall_underresolved
+                        stop 73
+                    end if
                     call field_error_grid(u_end, compat_u_ex, 0.16_rk, 33, 513, e_inf, e_l2, w_res, s_res)
                     write(*, '(*(g0,:,","))') merge('P1C_PRE', 'P1C    ', mode_leg == 1), &
                         trim(m_nms_b(im)), n_steps, dt, tot_st%fgt_calls, e_inf, e_l2, w_res
@@ -1621,9 +2218,10 @@ contains
             end do
         end do
         call set_legacy_timeslice(.false.)
-        if (trim(only_tag) == 'p1_pre') return
+        if (only_tag == 'p1a' .or. only_tag == 'p1b' .or. only_tag == 'p1c' .or. only_tag == 'p1_pre') return
         if (trim(only_tag) == 'p1_p3') goto 300
 
+100     continue
         ! --- Probe 1D: Incompatible semilinear g|_w != 0 (T=0.16, d=0.05) ---
         g_d = 0.05_rk
         cfg = solver_cfg()
@@ -1632,8 +2230,8 @@ contains
         cfg%tol_tree = 1.0e-13_rk
         cfg%uniform_lev = 0
         cfg%min_lev = 3
-        cfg%max_lev = 7
-        cfg%extra_levels = 1
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
         cfg%max_phys_boxes = 65536
         cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = .true.
@@ -1652,6 +2250,8 @@ contains
             end do
         end do
 
+        if (only_tag == 'p1d') return
+150     continue
         ! --- Probe 2A: Wall trace & normal derivative accuracy (pre vs post) ---
         do mode_leg = 1, 0, -1
             call bl_set_legacy_window(mode_leg == 1)
@@ -1696,6 +2296,7 @@ contains
         end do
         call bl_set_legacy_window(.false.)
 
+        if (only_tag == 'p2a') return
         ! --- Probe 2B: High-wavenumber incompatible source PDE (d=0.15, T=0.16) ---
 200     continue
         g_d = 0.15_rk
@@ -1705,18 +2306,29 @@ contains
         cfg%tol_tree = 1.0e-13_rk
         cfg%uniform_lev = 0
         cfg%min_lev = 4
-        cfg%max_lev = 7
-        cfg%extra_levels = 2
-        cfg%max_phys_boxes = 65536
-        cfg%max_ext_boxes = 262144
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+        cfg%max_phys_boxes = 131072
+        cfg%max_ext_boxes = 524288
         cfg%wall_bl_corr = .true.
         do im = 1, 2
             do idt = 1, 4
                 n_steps = ns_b(idt)
+                if (part_method > 0 .and. (im /= part_method .or. n_steps /= part_steps)) cycle
+                if (im == 2 .and. n_steps == 32) then
+                    cfg%min_lev = 7
+                    cfg%max_phys_boxes = 196608
+                    cfg%max_ext_boxes = 786432
+                    cfg%max_lev = 12
+                end if
                 dt = 0.16_rk / real(n_steps, rk)
                 call solve_forced_linear(compat_u0, audit_hiwave_f, 0.16_rk, n_steps, &
                     merge(METH_SIMPSON, METH_GL3, im == 1), cfg, u_end, tot_st, step_st, status)
-                if (status /= 0) stop 75
+                if (status /= 0) then
+                    write(*,'(*(g0,:,","))') 'HIWAVE_FAIL', im, n_steps, status, tot_st%fgt_calls, &
+                        tot_st%fgt_underresolved, tot_st%wall_underresolved
+                    stop 75
+                end if
                 call field_error_grid(u_end, audit_hiwave_u_ex, 0.16_rk, 129, 257, &
                     e_inf, e_l2, w_res, s_res)
                 write(*, '(*(g0,:,","))') 'P2_HIWAVE', merge('SIMPSON', 'GL3    ', im == 1), &
@@ -1725,6 +2337,7 @@ contains
         end do
         if (trim(only_tag) == 'hiwave') return
 
+250     continue
         ! --- Probe 2C: Narrow near-wall Gaussian spot (sigma=0.009, d=0.05, T=0.08, pre & post) ---
         g_d = 0.05_rk
         cfg = solver_cfg()
@@ -1732,11 +2345,11 @@ contains
         cfg%eps_fgt = 1.0e-11_rk
         cfg%tol_tree = 1.0e-12_rk
         cfg%uniform_lev = 0
-        cfg%min_lev = 3
-        cfg%max_lev = 8
-        cfg%extra_levels = 2
-        cfg%max_phys_boxes = 32768
-        cfg%max_ext_boxes = 131072
+        cfg%min_lev = 4
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+        cfg%max_phys_boxes = 65536
+        cfg%max_ext_boxes = 262144
         cfg%wall_bl_corr = .true.
         ns_w = [4, 8, 16, 32]
         do mode_leg = 1, 0, -1
@@ -1758,6 +2371,8 @@ contains
         end do
         call bl_set_legacy_window(.false.)
 
+        if (only_tag == 'p2c') return
+275     continue
         ! --- Probe 3: Semilinear 256-pt dealiasing & Citardauq physical branch ---
         cfg = solver_cfg()
         cfg%d = 0.02_rk
@@ -1794,6 +2409,9 @@ contains
         cfg%min_lev = 3
         cfg%max_lev = 5
         cfg%extra_levels = 2
+        ! Match the isolated positive-Jacobian root selftest. Iterative wall
+        ! feedback changes the algebraic equation that defines the analytic root.
+        cfg%wall_bl_corr = .false.
         call solve_forced_semilinear(compat_u0, audit_branch_g, 24.0_rk, 0.10_rk, 1, &
             2, SEMI_IMPLICIT_PT, cfg, u_co, tot_st, step_st, status)
         if (status /= 0) stop 79
@@ -1804,35 +2422,165 @@ contains
                 val_min = min(val_min, field_eval_pt(u_co, real(i, rk) / 64.0_rk, real(b, rk) / 64.0_rk))
             end do
         end do
-        u_pos_ex = (0.2_rk + sqrt(0.04_rk + 4.8_rk * 0.0025_rk)) / 2.4_rk
+        ! At the midpoint the AM2 source includes both g(t+h) and H(h)g(t).
+        u_pos_ex = (0.2_rk + sqrt(0.04_rk + 4.8_rk * 0.0025_rk * &
+            (1.0_rk + exp(-cfg%d * pi**2 * 0.10_rk)))) / 2.4_rk
+        if (abs(val_mid - u_pos_ex) > 1.e-9_rk .or. val_min <= 0.0_rk) error stop 'physical branch mismatch'
         write(*, '(*(g0,:,","))') 'P3_BRANCH', status, val_mid, u_pos_ex, val_min
-        if (trim(only_tag) == 'p1_p3') return
+        if (only_tag == 'p1_p3' .or. only_tag == 'p3') return
+350     continue
 
-        ! --- Probe 4: Same-leaf spectral cancellation guard (max_lev = 6 vs 7) ---
+        ! --- Probe 4: Same-leaf spectral cancellation guard (max_lev = 10 vs 11) ---
         g_d = 0.01_rk
         g_compat_case = 3
-        do im = 6, 7
+        do im = 10, 11
             cfg = solver_cfg()
             cfg%d = g_d
             cfg%eps_fgt = 1.0e-12_rk
             cfg%tol_tree = 1.0e-13_rk
             cfg%uniform_lev = 0
-            cfg%min_lev = 3
+            cfg%min_lev = 4
             cfg%max_lev = im
-            cfg%extra_levels = 3
+            cfg%extra_levels = 6
             cfg%max_phys_boxes = 65536
             cfg%max_ext_boxes = 262144
             cfg%wall_bl_corr = .true.
             dummy_ms = 0.0_rk
             call build_source_field(compat_u0, 0.0_rk, cfg, u0_f, dummy_ms, status)
+            if (status /= 0) error stop 'forced benchmark setup or step failed'
             call step_single_quad(u0_f, compat_f_src, 0.0_rk, 0.04_rk, METH_GL3, cfg, &
                 u_end, st, status)
+                if (status /= 0) error stop 'forced benchmark setup or step failed'
             call field_error_grid(u_end, compat_u_ex, 0.04_rk, 33, 513, e_004, e_l2, w_res, s_res)
             call step_single_quad(u0_f, compat_f_src, 0.0_rk, 0.02_rk, METH_GL3, cfg, &
                 u_end, st, status)
+                if (status /= 0) error stop 'forced benchmark setup or step failed'
             call field_error_grid(u_end, compat_u_ex, 0.02_rk, 33, 513, e_002, e_l2, w_res, s_res)
             write(*, '(*(g0,:,","))') 'PPG', im, e_004, e_002, st%nleaf_out
         end do
     end subroutine run_audit_probes
+
+    ! =========================================================================
+    ! Subcommand 11: bench_varstep_adapt
+    !   Benchmarks variable-step oscillatory-grid EAM3/4 & semilinear EAB-EAM,
+    !   plus embedded variable-dt controller (METH_SIMPSON vs METH_EAM3 vs METH_EAM4)
+    !   on a multi-timescale pulsed incompatible-wall problem.
+    ! =========================================================================
+    real(rk) function pulse_u_ex(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk), parameter :: t_p = 0.075_rk, w_p = 0.018_rk
+        real(rk) :: env
+        env = 1.0_rk + 4.0_rk * exp(-((t - t_p) / w_p)**2)
+        val = env * (0.6_rk + 0.4_rk * cos(2.0_rk * pi * x)) * 4.0_rk * z * (1.0_rk - z)
+    end function pulse_u_ex
+
+    real(rk) function pulse_f_src(x, z, t) result(val)
+        real(rk), intent(in) :: x, z, t
+        real(rk), parameter :: t_p = 0.075_rk, w_p = 0.018_rk
+        real(rk) :: env, denv, gx, gxx, hz, hzz
+        env = 1.0_rk + 4.0_rk * exp(-((t - t_p) / w_p)**2)
+        denv = 4.0_rk * (-2.0_rk * (t - t_p) / (w_p * w_p)) * exp(-((t - t_p) / w_p)**2)
+        gx = 0.6_rk + 0.4_rk * cos(2.0_rk * pi * x)
+        gxx = -1.6_rk * pi * pi * cos(2.0_rk * pi * x)
+        hz = 4.0_rk * z * (1.0_rk - z)
+        hzz = -8.0_rk
+        val = denv * gx * hz - g_d * env * (gxx * hz + gx * hzz)
+    end function pulse_f_src
+
+    subroutine run_bench_varstep_adapt()
+        type(solver_cfg) :: cfg
+        type(adapt_dt_cfg) :: dt_cfg
+        type(dt_trace_entry), allocatable :: trace(:)
+        type(pfield) :: u_end
+        type(step_stats) :: tot_st, step_st
+        integer, parameter :: ns_list(4) = [8, 16, 32, 64]
+        real(rk), parameter :: tols(4) = [1.0e-3_rk, 2.0e-4_rk, 4.0e-5_rk, 8.0e-6_rk]
+        integer, parameter :: ad_meths(3) = [METH_SIMPSON, METH_EAM3, METH_EAM4]
+        character(len=10), parameter :: ad_names(3) = ['SIMPSON   ', 'EAM3      ', 'EAM4      ']
+        real(rk), allocatable :: dt_seq(:)
+        real(rk) :: e_inf, e_l2, w_res, s_res, dt_min_u, dt_max_u
+        integer :: idt, n_steps, status, im, itol, n_acc, n_rej, k
+
+        ! Part A: Variable-step oscillatory-grid convergence (k_0 = 0 incompatible wall, T = 0.16)
+        g_d = 0.05_rk
+        g_compat_case = 3
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%min_lev = 5
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+
+        do im = 1, 2
+            do idt = 1, 4
+                n_steps = ns_list(idt)
+                allocate(dt_seq(n_steps))
+                call make_osc_dt_seq(n_steps, 0.16_rk, 0.45_rk, dt_seq)
+                call solve_forced_linear_varstep(compat_u0, compat_f_src, n_steps, dt_seq, &
+                    merge(METH_EAM3, METH_EAM4, im == 1), cfg, u_end, tot_st, step_st, status)
+                if (status /= 0) stop 96
+                call field_error_grid(u_end, compat_u_ex, 0.16_rk, 65, 257, e_inf, e_l2, w_res, s_res)
+                write(*, '(*(g0,:,","))') 'VARSTEP_LIN', merge('EAM3', 'EAM4', im == 1), &
+                    n_steps, minval(dt_seq), maxval(dt_seq), tot_st%fgt_calls, step_st%fgt_calls, &
+                    e_inf, e_l2, w_res, tot_st%step_total_ms
+                deallocate(dt_seq)
+            end do
+        end do
+
+        ! Part B: Variable-step semilinear oscillatory-grid convergence (g|_w /= 0, T = 0.16)
+        cfg%min_lev = 5
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+        do im = 1, 3
+            do idt = 1, 4
+                n_steps = ns_list(idt)
+                allocate(dt_seq(n_steps))
+                call make_osc_dt_seq(n_steps, 0.16_rk, 0.45_rk, dt_seq)
+                call solve_forced_semilinear_varstep(audit_p1d_u0_only, audit_p1d_g_src, &
+                    g_gamma, n_steps, dt_seq, 4, im, cfg, u_end, tot_st, step_st, status)
+                if (status /= 0) stop 97
+                call field_error_grid(u_end, audit_p1d_u_ex, 0.16_rk, 65, 129, &
+                    e_inf, e_l2, w_res, s_res)
+                write(*, '(*(g0,:,","))') 'VARSTEP_SEMI', im, n_steps, minval(dt_seq), &
+                    maxval(dt_seq), tot_st%fgt_calls, step_st%fgt_calls, e_inf, e_l2, w_res, &
+                    tot_st%step_total_ms
+                deallocate(dt_seq)
+            end do
+        end do
+
+        ! Part C: Multi-timescale pulsed incompatible-wall problem (f|_w /= 0, T = 0.20)
+        ! comparing single-step SIMPSON vs variable-step multistep EAM3 and EAM4.
+        g_d = 0.05_rk
+        cfg = solver_cfg()
+        cfg%d = g_d
+        cfg%eps_fgt = 1.0e-12_rk
+        cfg%tol_tree = 1.0e-13_rk
+        cfg%min_lev = 5
+        cfg%max_lev = 12
+        cfg%extra_levels = 6
+
+        do im = 1, 3
+            do itol = 1, 4
+                dt_cfg = adapt_dt_cfg(atol=tols(itol), rtol=tols(itol), dt_init=0.020_rk, &
+                    dt_min=5.0e-5_rk, dt_max=0.050_rk, max_steps=1024)
+                call solve_forced_adaptive_dt(pulse_u_ex, pulse_f_src, 0.20_rk, &
+                    ad_meths(im), cfg, dt_cfg, u_end, tot_st, n_acc, n_rej, trace, status)
+                if (status /= 0) stop 98
+                call field_error_grid(u_end, pulse_u_ex, 0.20_rk, 65, 129, e_inf, e_l2, w_res, s_res)
+                dt_min_u = huge(1.0_rk)
+                dt_max_u = 0.0_rk
+                do k = 1, size(trace)
+                    if (trace(k)%accepted) then
+                        dt_min_u = min(dt_min_u, trace(k)%dt)
+                        dt_max_u = max(dt_max_u, trace(k)%dt)
+                    end if
+                end do
+                write(*, '(*(g0,:,","))') 'ADAPT_DT', trim(ad_names(im)), tols(itol), &
+                    n_acc, n_rej, tot_st%fgt_calls, dt_min_u, dt_max_u, e_inf, e_l2, &
+                    w_res, tot_st%step_total_ms
+            end do
+        end do
+    end subroutine run_bench_varstep_adapt
 
 end program forced_driver

@@ -1,5 +1,4 @@
 # Cross-platform GNU Makefile for moi_fgt_forced (macOS, Windows, Linux)
-# Zero external dependencies: requires only GNU Fortran (gfortran) and ar.
 
 ifeq ($(OS),Windows_NT)
   EXE := .exe
@@ -12,6 +11,7 @@ ifeq ($(OS),Windows_NT)
     endif
     MKDIR_P = if not exist "$(subst /,\,$(1))" mkdir "$(subst /,\,$(1))"
     RM_RF   = if exist "$(subst /,\,$(1))" rmdir /s /q "$(subst /,\,$(1))"
+    RM_F    = if exist "$(subst /,\,$(1))" del /f /q "$(subst /,\,$(1))"
     RUN_EXE = "$(subst /,\,$(1))"
   else
     ifneq ($(wildcard $(MOI_TOOLCHAIN)/gfortran.exe),)
@@ -19,6 +19,7 @@ ifeq ($(OS),Windows_NT)
     endif
     MKDIR_P = mkdir -p "$(1)"
     RM_RF   = rm -rf "$(1)"
+    RM_F    = rm -f "$(1)"
     RUN_EXE = ./$(1)
   endif
 else
@@ -26,6 +27,7 @@ else
   EXE :=
   MKDIR_P = mkdir -p "$(1)"
   RM_RF   = rm -rf "$(1)"
+  RM_F    = rm -f "$(1)"
   RUN_EXE = ./$(1)
   ifeq ($(UNAME_S),Darwin)
     LDFLAGS_PLATFORM := -Wl,-stack_size,0x2000000
@@ -44,6 +46,9 @@ else
 endif
 
 ifeq ($(origin FC),default)
+  FC := gfortran
+endif
+ifeq ($(FC),f77)
   FC := gfortran
 endif
 ifeq ($(origin AR),default)
@@ -116,6 +121,7 @@ LIB_HEAT   := $(BUILD_DIR)/libmoi_heat.a
 LIB_FORCED := $(BUILD_DIR)/libmoi_forced.a
 EXE_OPT    := $(BUILD_DIR)/forced_driver$(EXE)
 EXE_CHK    := $(BUILD_DIR)/forced_check$(EXE)
+EXE_GUARD  := $(BUILD_DIR)/forced_ops_guards$(EXE)
 
 .PHONY: all libs test check clean help
 
@@ -142,7 +148,7 @@ $(OBJ_DIR)/%.o: vendor/fgt/src/common/%.f | $(OBJ_DIR)
 $(OBJ_DIR)/%.o: vendor/platform/%.f90 | $(OBJ_DIR)
 	$(FC) $(FFLAGS_PLAT) -J$(OBJ_DIR) -c $< -o $@
 
-# Bundled MOI-FGT operator modules (explicit DAG for parallel make -j)
+# Vendored MOI-FGT operator modules (explicit DAG for parallel make -j)
 $(OBJ_DIR)/%.o: vendor/moi_fgt/%.f90 | $(OBJ_DIR)
 	$(FC) $(FFLAGS_OP) -I$(OBJ_DIR) -J$(OBJ_DIR) -c $< -o $@
 
@@ -162,11 +168,11 @@ $(OBJ_DIR)/forced_heat_solver.o: $(OBJ_DIR)/moi_cheb.o $(OBJ_DIR)/moi_tree.o $(O
 
 # Static libraries & optimized driver
 $(LIB_HEAT): $(OP_OBJS) $(VENDOR_OBJS) | $(BUILD_DIR)
-	@$(call RM_RF,$@)
+	@$(call RM_F,$@)
 	$(AR) rcs $@ $(OP_OBJS) $(VENDOR_OBJS)
 
 $(LIB_FORCED): $(FORCED_OBJS) | $(BUILD_DIR)
-	@$(call RM_RF,$@)
+	@$(call RM_F,$@)
 	$(AR) rcs $@ $(FORCED_OBJS)
 
 $(EXE_OPT): tests/forced_driver.f90 $(LIB_FORCED) $(LIB_HEAT)
@@ -195,7 +201,11 @@ $(EXE_CHK): tests/forced_driver.f90 $(FORCED_CHK_OBJS) $(OP_CHK_OBJS) $(VENDOR_O
 test: all
 	$(call RUN_EXE,$(EXE_OPT)) selftest
 
-check: $(EXE_CHK)
+$(EXE_GUARD): tests/forced_ops_guards.f90 $(FORCED_CHK_OBJS) $(OP_CHK_OBJS) $(VENDOR_OBJS)
+	$(FC) $(FFLAGS_CHECK) -I$(CHK_DIR) $< $(FORCED_CHK_OBJS) $(OP_CHK_OBJS) $(VENDOR_OBJS) $(LDFLAGS) -o $@
+
+check: $(EXE_CHK) $(EXE_GUARD)
+	$(call RUN_EXE,$(EXE_GUARD))
 	$(call RUN_EXE,$(EXE_CHK)) selftest
 
 clean:

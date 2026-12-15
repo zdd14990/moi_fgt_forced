@@ -957,8 +957,9 @@ C$OMP PARALLEL DO DEFAULT(SHARED) PRIVATE(i)
 C$OMP END PARALLEL DO      
 
 
-c     Setting parameters for level = 0
-      if(itree(iptr(4)).eq.0) then
+c     Children inherit this list. A root plane wave already includes
+c     the root self interaction, also when an initial root leaf splits.
+      if(itree(iptr(4)).eq.0.and.ifpwexp(1).ne.1) then
          nlist1(1) = 1 
          list1(1,1) = 1
       else

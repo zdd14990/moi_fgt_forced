@@ -567,7 +567,10 @@ c     scale is the ratio of the source box size to the target box size.
 
       m0=mrefinelev+1
       do i0=m0,-1,-1
-      do j0=1,2**m0
+c     For an initially mixed periodic tree the unwrapped L1 source
+c     and its shifted copy can be 5/4 source widths from an L2 target.
+c     Include j0=3 for the half-size target (k=-5 and its reflection).
+      do j0=1,max(3,2**m0)
          if (i0.gt.0) then
             k=-2**(m0-i0)-2**(m0-i0+1)*(j0-1)
          elseif (i0.eq.0) then
@@ -1301,11 +1304,8 @@ c
 c     given an mxn matrix a, determine its sparse pattern
 c      
 c     input:
-c     eps - zero threshold
-c           if all entries are < eps in magnitude, then the
-c           matrix is regarded as the zero matrix. Otherwise,
-c           the entries < eps * ||a||_infinity are regarded 
-c           as zero.
+c     eps - relative drop tolerance, scaled by max(abs(a))/n.
+c           Drop an entire table only if it is identically zero.
 c
 c     m,n - number of rows and columns of the input matrix
 c     a - mxn input matrix
@@ -1333,7 +1333,9 @@ c              0 if the matrix is not the zero matrix
       enddo
 
 cccc      print *, 'matrix infinity norm=', dmax
-      if (dmax .le. 2d-16) then
+c     Integrals are still unnormalized here. A self table can be
+c     O(sqrt(delta)) and still yield an O(1) normalized potential.
+      if (dmax .eq. 0d0) then
          ifzero = 1
          return
       endif

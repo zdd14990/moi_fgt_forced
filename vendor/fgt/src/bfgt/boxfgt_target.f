@@ -2,12 +2,13 @@ c
 c    $Date$
 c    $Revision$
 
-c     Target-clipped research entry; all source work is retained.
+c     Target-clipped MOI entry with 4-quadrant source PW symmetry.
 c     itarget(nboxes): nonzero for requested leaves AND ancestors.
 c     The caller must supply closure to at least the PW cutoff level;
 c     closure to the root is safe. Never use this mask on sources.
-c     Supports ifpgh=1, ifpghtarg=0, and ifnewtree=0, 1, or 2 (clamped)
-c     (ifnewtree>=1 requires scalar 2D 2x2 MOI: nd=1, ndim=2, bs0=2).
+c     Supports ifpgh=1, ifpghtarg=0 and ifnewtree=0 (fixed), 1/2
+c     (strict/clamped), or 3/4 (same, caller checks the wall).
+c     (ifnewtree>=1 requires 2D 2x2 MOI: nd>=1, ndim=2, bs0=2).
 c     Inactive output leaves are not computed. Preserve the original
 c     caller initialization of pot for additive direct interactions.
       subroutine boxfgt_target(nd,ndim,delta,eps,ipoly,iperiod,
@@ -98,6 +99,7 @@ c         hesse - double precision (nd,ndim*(ndim+1)/2,ntarg)
 c            hessian of the volume potential at targets
 c
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
       real *8 eps
       integer nboxes,nlevels,ntarg,ifpgh,ifpghtarg
       integer iptr(8),ltree
@@ -121,7 +123,7 @@ c
 cc     additional fgt variables
 c
       integer *8 lmptot
-      integer *8, allocatable :: iaddr(:,:)
+      integer *8, allocatable, save :: iaddr(:,:)
       real *8, allocatable :: rmlexp(:)
 
       real *8, allocatable :: pot2(:,:,:)
@@ -160,11 +162,11 @@ c      write(*,*) ifpghtarg
 
 c     Supports potential-only fixed-tree or 2x2 MOI native tree selection.
       if (ifpgh.ne.1.or.ifpghtarg.ne.0.or.
-     1    (ifnewtree.lt.0.or.ifnewtree.gt.2)) then
+     1    (ifnewtree.lt.0.or.ifnewtree.gt.4)) then
          ifnewtree=-3
          return
       endif
-      if (ifnewtree.ge.1.and.(ndim.ne.2.or.nd.ne.1.or.
+      if (ifnewtree.ge.1.and.(ndim.ne.2.or.nd.lt.1.or.
      1    ipoly.ne.1.or.iperiod.ne.1.or.boxsize(0).ne.2d0)) then
          ifnewtree=-3
          return
@@ -222,7 +224,14 @@ c     iiaddr is pointer to iaddr array, itself contained in workspace.
 c
 c       ... allocate iaddr and temporary arrays
 c
-      allocate(iaddr(2,nboxes))
+      if (.not.allocated(iaddr)) then
+         allocate(iaddr(2,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(iaddr,2).lt.nboxes) then
+         deallocate(iaddr)
+         allocate(iaddr(2,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
 c
 c
 c     allocate memory need by multipole, local expansions at all levels
@@ -264,8 +273,10 @@ C$    time1=omp_get_wtime()
      3       ifpgh,pot,grad,hess,ifnewtree,
      4       ntarg,targs,ifpghtarg,pote,grade,hesse,timeinfo,itarget)
       elseif (ifpghtarg.eq.3 .and. ifpgh.eq.1) then
-         allocate(grad2(nd,ndim,npbox,nboxes))
-         allocate(hess2(nd,nhess,npbox,nboxes))
+         allocate(grad2(nd,ndim,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(hess2(nd,nhess,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          do i=1,nboxes
          do j=1,npbox
          do k=1,ndim
@@ -295,7 +306,8 @@ C$    time1=omp_get_wtime()
      3       ifpgh2,pot,grad2,hess2,ifnewtree,
      4       ntarg,targs,ifpghtarg,pote,grade,hesse,timeinfo,itarget)
       elseif (ifpghtarg.eq.3 .and. ifpgh.eq.2) then
-         allocate(hess2(nd,nhess,npbox,nboxes))
+         allocate(hess2(nd,nhess,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          do i=1,nboxes
          do j=1,npbox
          do k=1,nhess
@@ -313,7 +325,8 @@ C$    time1=omp_get_wtime()
      3       ifpgh2,pot,grad,hess2,ifnewtree,
      4       ntarg,targs,ifpghtarg,pote,grade,hesse,timeinfo,itarget)
       elseif (ifpghtarg.eq.2 .and. ifpgh.eq.1) then
-         allocate(grad2(nd,ndim,npbox,nboxes))
+         allocate(grad2(nd,ndim,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          do i=1,nboxes
          do j=1,npbox
          do k=1,ndim
@@ -338,6 +351,8 @@ C$        time2=omp_get_wtime()
      1   time2-time1,1)
 
       deallocate(rmlexp)
+      return
+ 9900 ifnewtree=-2
       return
       end
 c
@@ -449,6 +464,7 @@ c         hesse - double precision (nd,ndim*(ndim+1)/2,ntarg)
 c            hessian of the volume potential at targets
 c
       implicit real *8 (a-h,o-z)
+      integer moi_alloc
       integer nd,ndim
       real *8 delta,eps
       integer nboxes,nlevels,ntarg
@@ -481,11 +497,11 @@ c
 cc        temporary variables
 c
 c     direction interaction list
-      integer, allocatable :: nlist1(:),list1(:,:)
+      integer, allocatable, save :: nlist1(:),list1(:,:)
 c     plane wave interaction list
       integer, allocatable :: nlistpw(:), listpw(:,:)
 c     box flag array
-      integer, allocatable :: ifpwexp(:)
+      integer, allocatable, save :: ifpwexp(:)
 
       integer ndirect,itype
       integer ixyz(ndim)
@@ -507,7 +523,7 @@ c     1d plane wave related tables
       complex *16, allocatable :: tab_pw2dxx(:,:,:)
 
 c     for extra targets
-      real *8, allocatable :: coefsp(:,:,:)
+      real *8, allocatable, save :: coefsp(:,:,:)
       real *8, allocatable :: coefsg(:,:,:,:)
       real *8, allocatable :: coefsh(:,:,:,:)
 
@@ -517,18 +533,27 @@ c     for asymptotic calculations
       real *8, allocatable :: hvals(:,:,:,:)
 
 c     for refinement and coarsening
-      integer, allocatable :: ifrefine(:),imaxrefinelev(:),irefinelev(:)
+      integer, allocatable, save :: ifrefine(:),imaxrefinelev(:)
+      integer, allocatable, save :: irefinelev(:)
       character*1 logdec
-      logical ifclamp
-      real*8 audit(6)
+      logical ifclamp,wall_missed,limit_hit,probe_active
+      common /moi_wall_audit/ wall_missed
+      integer nprobe,image_id,moi_physical_leaf
+      real*8 probe_ratio,source_peak(nd)
+      real*8, allocatable :: probe(:,:)
+      complex*16, allocatable :: probe_tab(:,:,:)
+      complex*16 probe_der(max(1,npw),3),probe_dxx(max(1,npw),3)
+      real*8 wall_h,wall_ratio,moi_wall_ratio
+      real*8 audit(6),channel_norm(nd),channel_tol(nd)
       common /moi_native_audit/ audit
-      integer iphase,ifirst,ilast,ier_moi
+      integer iphase,ifirst,ilast,ier_moi,image_src
       integer nblock(0:nlevels),ilevstart(0:nlevels+1)
       integer isgn(ndim,2**ndim)
-      integer, allocatable :: nboxid(:)
-      integer, allocatable :: ifdelete(:)
+      integer, allocatable, save :: nboxid(:)
+      integer, allocatable, save :: ifdelete(:)
       complex *16, allocatable :: pwchild(:),pwref(:,:),pwtmp(:,:)
       integer nrefpw,caprefpw,ier_pw,nwork0,ier_alloc,iflocref
+      integer ifmoisym,ilev_sync,nblev,nqlev,ml1_req
       
 c     1d direct evaluation tables
       real *8, allocatable :: tab_loc(:,:,:,:)
@@ -547,11 +572,11 @@ c     1d direct evaluation tables
       
 c     Supports potential-only fixed-tree or 2x2 MOI native tree selection.
       if (ifpgh.ne.1.or.ifpghtarg.ne.0.or.
-     1    (ifnewtree.lt.0.or.ifnewtree.gt.2)) then
+     1    (ifnewtree.lt.0.or.ifnewtree.gt.4)) then
          ifnewtree=-3
          return
       endif
-      if (ifnewtree.ge.1.and.(ndim.ne.2.or.nd.ne.1.or.
+      if (ifnewtree.ge.1.and.(ndim.ne.2.or.nd.lt.1.or.
      1    ipoly.ne.1.or.iperiod.ne.1.or.boxsize(0).ne.2d0)) then
          ifnewtree=-3
          return
@@ -560,10 +585,17 @@ c     Supports potential-only fixed-tree or 2x2 MOI native tree selection.
 
 
 
-      ifclamp = (ifnewtree.eq.2)
-      if (ifnewtree.eq.2) ifnewtree = 1
       done = 1
       pi = atan(done)*4
+c     Every MOI wall is checked, regardless of kernel width.
+      wall_missed=.false.
+      wall_h=huge(1d0)
+      if(ifnewtree.ge.1.and.ndim.eq.2.and.ipoly.eq.1.and.
+     1   boxsize(0).eq.2d0) wall_h=0d0
+      probe_active=ndim.eq.2.and.ipoly.eq.1.and.norder.eq.8.and.
+     1   iperiod.eq.1
+      ifclamp = (ifnewtree.eq.2.or.ifnewtree.eq.4)
+      if (ifnewtree.ge.1) ifnewtree = 1
 
       bs0 = boxsize(0)
       mc = 2**ndim
@@ -581,7 +613,8 @@ c     get planewave nodes and weights
       iperiod0=iperiod
       npwlevel0=npwlevel
       delta0=delta
-      allocate(ws(max(200,2*npw+8)),ts(max(200,2*npw+8)))
+      allocate(ws(max(200,2*npw+8)),ts(max(200,2*npw+8)),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       if ((npwlevel.le.1).and.(npwlevel.le.nlevels)
      1    .and.(iperiod.eq.1)) then
 c     Method: in this case, the periodic Green's function admits an efficient
@@ -627,13 +660,15 @@ c
       moimeta(2:6)=(/npwlevel,npw,nlevels,iperiod0,iperiod/)
       if(ifprint.eq.1) call prinf('npw=*',npw,1)
       allocate(xq(norder),umat(norder,norder),
-     1    vmat(norder,norder),wts(norder))
+     1    vmat(norder,norder),wts(norder),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
      
       itype = 2
       if (ipoly.eq.0) call legeexps(itype,norder,xq,umat,vmat,wts)
       if (ipoly.eq.1) call chebexps(itype,norder,xq,umat,vmat,wts)
 c      
-      allocate(umat_nd(norder,norder,ndim))
+      allocate(umat_nd(norder,norder,ndim),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       norder2=norder*norder
       do i=1,ndim
          call dcopy_f77(norder2,umat,1,umat_nd(1,1,i),1)
@@ -671,7 +706,15 @@ c           Check if the current box is a leaf box
       enddo
 
       if ((ifnewtree.eq.1).or.(ifpghtarg.gt.0)) then
-         allocate(coefsp(nd,npbox,nboxes))
+         if (.not.allocated(coefsp)) then
+            allocate(coefsp(nd,npbox,nboxes),stat=moi_alloc)
+            if(moi_alloc.ne.0) goto 9900
+         elseif (size(coefsp,1).ne.nd .or. size(coefsp,2).ne.npbox
+     1       .or. size(coefsp,3).lt.nboxes) then
+            deallocate(coefsp)
+            allocate(coefsp(nd,npbox,nboxes),stat=moi_alloc)
+            if(moi_alloc.ne.0) goto 9900
+         endif
       endif
       
 c      nasym=2
@@ -689,24 +732,40 @@ c       compute list info
 c
 c     check whether we need to create and evaluate planewave expansions 
 c     for boxes
-      allocate(ifpwexp(nboxes))
-      call gnd_find_pwexp_boxes(ndim,npwlevel,nboxes,
+      if (.not.allocated(ifpwexp)) then
+         allocate(ifpwexp(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(ifpwexp).lt.nboxes) then
+         deallocate(ifpwexp)
+         allocate(ifpwexp(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      call gnd_find_pwexp_boxes(ndim,npwlevel,nboxes0,
      1    nlevels,ltree,itree,iptr,iperiod,ifpwexp)
       
       isep = 1
-      call compute_mnlist1(ndim,nboxes,nlevels,itree(iptr(1)),centers,
+      call compute_mnlist1(ndim,nboxes0,nlevels,itree(iptr(1)),centers,
      1    boxsize,itree(iptr(3)),itree(iptr(4)),itree(iptr(5)),
      2    isep,itree(iptr(6)),itree(iptr(7)),iperiod,mnlist1)
       
-      allocate(list1(mnlist1,nboxes),nlist1(nboxes))
+      ml1_req = max(1,mnlist1)
+      if (.not.allocated(list1)) then
+         allocate(list1(ml1_req,nboxes),nlist1(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(list1,1).lt.ml1_req .or. size(list1,2).lt.nboxes
+     1    .or. size(nlist1).lt.nboxes) then
+         deallocate(list1,nlist1)
+         allocate(list1(ml1_req,nboxes),nlist1(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
 
 c     modified list1 for direct evaluation
 c     list1 of a childless source box ibox at ilev<=npwlevel
 c     contains all childless target boxes that are neighbors of ibox
 c     at or above npwlevel
       call gnd_compute_modified_list1(ndim,npwlevel,ifpwexp,
-     1    nboxes,nlevels,ltree,itree,iptr,centers,boxsize,iperiod,
-     2    mnlist1,nlist1,list1)
+     1    nboxes0,nlevels,ltree,itree,iptr,centers,boxsize,iperiod,
+     2    size(list1,1),nlist1,list1)
 
 c     compute the tables converting Legendre polynomial expansion to potential
 c     values, used in direct evaluation
@@ -738,7 +797,12 @@ c     skip completely in the root-box Fourier / pure-PW regime (nl1 == 0).
 
       nexp=0
 c     direct evaluation if the cutoff level is >= the maximum level 
-      if (npwlevel .ge. nlevels .and. npwlevel.gt.0) goto 1800
+      ifmoisym = 0
+      if (npwlevel .ge. nlevels .and. npwlevel.gt.0) then
+         call moi_check_source_sym(nd,ndim,norder,npbox,ipoly,iperiod0,
+     1       bs0,nlevels,0,itree,iptr,centers,ifpwexp,fvals,ifmoisym)
+         goto 1800
+      endif
 
 
 
@@ -760,9 +824,12 @@ c     to planewave expansion
       enddo
 
 c     compute the tables converting planewave expansions to potential values
-      allocate(tab_pw2pot(npw,norder,0:nlevels))
-      allocate(tab_pw2der(npw,norder,0:nlevels))
-      allocate(tab_pw2dxx(npw,norder,0:nlevels))
+      allocate(tab_pw2pot(npw,norder,0:nlevels),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tab_pw2der(npw,norder,0:nlevels),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      allocate(tab_pw2dxx(npw,norder,0:nlevels),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       
       do ilev=nlevstart,nlevels
          call mk_pw2pgh_tables(norder,npw,ts,xq,delta0,boxsize(ilev),
@@ -776,7 +843,8 @@ c     compute the tables converting planewave expansions to potential values
       enddo
       
       nmax = nlevels-max(npwlevel,0)      
-      allocate(wpwmsshift(nexp,mc,max(nmax,1)))
+      allocate(wpwmsshift(nexp,mc,max(nmax,1)),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       xmin2 = boxsize(nlevels)/sqrt(delta0)/2
       if (nmax.gt.0) then
          call gnd_mk_merge_split_pw_matrices(ndim,xmin2,npw,ts,nmax,
@@ -784,7 +852,8 @@ c     compute the tables converting planewave expansions to potential values
       endif
 
       nmax = 1
-      allocate(wpwshift(nexp,(2*nmax+1)**ndim))
+      allocate(wpwshift(nexp,(2*nmax+1)**ndim),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       xmin  = boxsize(nlevstart)/sqrt(delta0)
       call gnd_mk_pw_translation_matrices(ndim,xmin,npw,ts,nmax,
      1    wpwshift)
@@ -797,13 +866,16 @@ c
 c
 c     compute list info
 c
-      call gnd_compute_mnlistpw(ndim,nboxes,nlevels,ltree,itree,
+      call gnd_compute_mnlistpw(ndim,nboxes0,nlevels,ltree,itree,
      1    iptr,centers,boxsize,mnlistpw)
-      allocate(nlistpw(nboxes),listpw(mnlistpw,nboxes))
+      allocate(nlistpw(nboxes0),listpw(mnlistpw,nboxes0),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
 c     listpw contains source boxes in the pw interaction
-      call gnd_compute_listpw(ndim,npwlevel,nboxes,nlevels,
+      call gnd_compute_listpw(ndim,npwlevel,nboxes0,nlevels,
      1    ltree,itree,iptr,centers,boxsize,itree(iptr(1)),
      3    mnlistpw,nlistpw,listpw)
+      call moi_check_source_sym(nd,ndim,norder,npbox,ipoly,iperiod0,
+     1    bs0,nlevels,nexp,itree,iptr,centers,ifpwexp,fvals,ifmoisym)
       
 c
       call cpu_time(time2)
@@ -835,24 +907,45 @@ c
 
       call cpu_time(time1)
 C$        time1=omp_get_wtime()
-      do 1100 ilev = nlevels,nlevstart,-1
+      if (ifmoisym.eq.1) then
+        ilev_sync = max(nlevstart,1)
+        do ilev = nlevels,ilev_sync,-1
+          nblev = itree(2*ilev+2)-itree(2*ilev+1)+1
+          if (nblev.gt.0) then
+            nqlev = nblev/4
+            do ibox = itree(2*ilev+1),itree(2*ilev+1)+nqlev-1
+              if (ifpwexp(ibox).eq.1) then
+                nchild = itree(iptr(4)+ibox-1)
+                if (nchild.eq.0) then
+                  moiwork(1)=moiwork(1)+1_8
+                  call gnd_tens_prod_to_pw(ndim,nd,norder,
+     1                fvals(1,1,ibox),npw,tab_poly2pw(1,1,ilev),
+     2                rmlexp(iaddr(1,ibox)))
+                endif
+              endif
+            enddo
+          endif
+        enddo
+      else
+        do 1100 ilev = nlevels,nlevstart,-1
 C$OMP PARALLEL DO DEFAULT (SHARED)
 C$OMP$PRIVATE(ibox,nchild)
 C$OMP$SCHEDULE(DYNAMIC)
-        do ibox=itree(2*ilev+1),itree(2*ilev+2)
-          if (ifpwexp(ibox).eq.1) then
-            nchild = itree(iptr(4)+ibox-1)
-c           Check if current box is a leaf box            
-            if(nchild.eq.0) then
-c             form PW expansion directly
-              moiwork(1)=moiwork(1)+1_8
-              call gnd_tens_prod_to_pw(ndim,nd,norder,fvals(1,1,ibox),
-     1             npw,tab_poly2pw(1,1,ilev),rmlexp(iaddr(1,ibox)))
+          do ibox=itree(2*ilev+1),itree(2*ilev+2)
+            if (ifpwexp(ibox).eq.1) then
+              nchild = itree(iptr(4)+ibox-1)
+c             Check if current box is a leaf box
+              if(nchild.eq.0) then
+c               form PW expansion directly
+                moiwork(1)=moiwork(1)+1_8
+                call gnd_tens_prod_to_pw(ndim,nd,norder,fvals(1,1,ibox),
+     1               npw,tab_poly2pw(1,1,ilev),rmlexp(iaddr(1,ibox)))
+              endif
             endif
-          endif
-        enddo
+          enddo
 C$OMP END PARALLEL DO
- 1100 continue
+ 1100   continue
+      endif
       
       call cpu_time(time2)
 C$       time2 = omp_get_wtime()
@@ -874,27 +967,86 @@ C$       time2 = omp_get_wtime()
       call cpu_time(time1)
 C$    time1=omp_get_wtime()
 c
-      do 1200 ilev=nlevels-1,nlevstart,-1
-        klev = nlevels - ilev
-C$OMP PARALLEL DO DEFAULT(SHARED)
-C$OMP$PRIVATE(ibox,jbox,i,nchild,k)
-C$OMP$SCHEDULE(DYNAMIC)
-        do ibox = itree(2*ilev+1),itree(2*ilev+2)
-           nchild = itree(iptr(4)+ibox-1)
-           if (nchild .gt. 0) then
+      if (ifmoisym.eq.1) then
+        ilev_sync = max(nlevstart,1)
+        do ilev = nlevels-1,ilev_sync,-1
+          klev = nlevels - ilev
+          nblev = itree(2*ilev+2)-itree(2*ilev+1)+1
+          if (nblev.gt.0) then
+            nqlev = nblev/4
+            do ibox = itree(2*ilev+1),itree(2*ilev+1)+nqlev-1
+              nchild = itree(iptr(4)+ibox-1)
+              if (nchild.gt.0) then
+                call gnd_pwzero(nd,rmlexp(iaddr(1,ibox)),nexp)
+              endif
+              do i=1,nchild
+                jbox = itree(iptr(5)+mc*(ibox-1)+i-1)
+                call gnd_find_msshift_ind(ndim,centers(1,ibox),
+     1              centers(1,jbox),k)
+                moiwork(2)=moiwork(2)+1_8
+                call gnd_shiftpw(nd,nexp,rmlexp(iaddr(1,jbox)),
+     1              rmlexp(iaddr(1,ibox)),wpwmsshift(1,k,klev))
+              enddo
+            enddo
+          endif
+        enddo
+        if (ilev_sync.le.nlevels) then
+          nblev = itree(2*ilev_sync+2)-itree(2*ilev_sync+1)+1
+          if (nblev.gt.0) then
+            nqlev = nblev/4
+            do ibox = itree(2*ilev_sync+1),
+     1          itree(2*ilev_sync+1)+nqlev-1
+              if (ifpwexp(ibox).eq.1) then
+                call moi_sync_quad_pw(nd,npw,
+     1              rmlexp(iaddr(1,ibox)),
+     2              rmlexp(iaddr(1,ibox+nqlev)),
+     3              rmlexp(iaddr(1,ibox+2*nqlev)),
+     4              rmlexp(iaddr(1,ibox+3*nqlev)))
+              endif
+            enddo
+          endif
+        endif
+        if (nlevstart.eq.0 .and. nlevels.ge.1) then
+          ilev = 0
+          klev = nlevels
+          do ibox = itree(1),itree(2)
+            nchild = itree(iptr(4)+ibox-1)
+            if (nchild.gt.0) then
               call gnd_pwzero(nd,rmlexp(iaddr(1,ibox)),nexp)
-           endif
-           do i=1,nchild
+            endif
+            do i=1,nchild
               jbox = itree(iptr(5)+mc*(ibox-1)+i-1)
               call gnd_find_msshift_ind(ndim,centers(1,ibox),
      1            centers(1,jbox),k)
               moiwork(2)=moiwork(2)+1_8
               call gnd_shiftpw(nd,nexp,rmlexp(iaddr(1,jbox)),
      1            rmlexp(iaddr(1,ibox)),wpwmsshift(1,k,klev))
-           enddo
-        enddo
+            enddo
+          enddo
+        endif
+      else
+        do 1200 ilev=nlevels-1,nlevstart,-1
+          klev = nlevels - ilev
+C$OMP PARALLEL DO DEFAULT(SHARED)
+C$OMP$PRIVATE(ibox,jbox,i,nchild,k)
+C$OMP$SCHEDULE(DYNAMIC)
+          do ibox = itree(2*ilev+1),itree(2*ilev+2)
+             nchild = itree(iptr(4)+ibox-1)
+             if (nchild .gt. 0) then
+                call gnd_pwzero(nd,rmlexp(iaddr(1,ibox)),nexp)
+             endif
+             do i=1,nchild
+                jbox = itree(iptr(5)+mc*(ibox-1)+i-1)
+                call gnd_find_msshift_ind(ndim,centers(1,ibox),
+     1              centers(1,jbox),k)
+                moiwork(2)=moiwork(2)+1_8
+                call gnd_shiftpw(nd,nexp,rmlexp(iaddr(1,jbox)),
+     1              rmlexp(iaddr(1,ibox)),wpwmsshift(1,k,klev))
+             enddo
+          enddo
 C$OMP END PARALLEL DO    
- 1200 continue
+ 1200   continue
+      endif
      
       call cpu_time(time2)
 C$    time2=omp_get_wtime()
@@ -1021,7 +1173,7 @@ C$OMP$SCHEDULE(DYNAMIC)
                call gnd_pw2pgh(ndim,nd,norder,npw,
      1            rmlexp(iaddr(2,ibox)),tab_pw2pot(1,1,ilev),
      2            tab_pw2der(1,1,ilev),tab_pw2dxx(1,1,ilev),ifpgh,
-     3            pot(1,1,ibox),grad(1,1,1,ibox),hess(1,1,1,ibox))
+     3            pot(1,1,ibox),grad(1,1,1,merge(ibox,1,ifpgh.ge.2)),hess(1,1,1,merge(ibox,1,ifpgh.ge.3)))
              endif
            endif
         enddo
@@ -1070,7 +1222,7 @@ cccc       jbox is the source box
              if (iperiod.eq.1.and.jlev.eq.0) then
                 call gnd_pghloc_per0(ndim,nd,norder,
      1              fvals(1,1,jbox),ifpgh,pot(1,1,ibox),
-     2              grad(1,1,1,ibox),hess(1,1,1,ibox),nloctab,
+     2              grad(1,1,1,merge(ibox,1,ifpgh.ge.2)),hess(1,1,1,merge(ibox,1,ifpgh.ge.3)),nloctab,
      3              tab_loc(1,1,-nloctab,ilev),
      4              tabx_loc(1,1,-nloctab,ilev),
      5              tabxx_loc(1,1,-nloctab,ilev),
@@ -1086,7 +1238,7 @@ cccc       jbox is the source box
                 moiwork(6)=moiwork(6)+1_8
                 call gnd_tens_prod_to_pghloc(ndim,nd,norder,
      1              fvals(1,1,jbox),ifpgh,pot(1,1,ibox),
-     2              grad(1,1,1,ibox),hess(1,1,1,ibox),nloctab,
+     2              grad(1,1,1,merge(ibox,1,ifpgh.ge.2)),hess(1,1,1,merge(ibox,1,ifpgh.ge.3)),nloctab,
      3              tab_loc(1,1,-nloctab,ilev),
      4              tabx_loc(1,1,-nloctab,ilev),
      5              tabxx_loc(1,1,-nloctab,ilev),
@@ -1188,7 +1340,7 @@ c first image, always farthest from the original source box
                       moiwork(6)=moiwork(6)+1_8
                       call gnd_tens_prod_to_pghloc(ndim,nd,norder,
      1                    fvals(1,1,jbox),ifpgh,pot(1,1,ibox),
-     2                    grad(1,1,1,ibox),hess(1,1,1,ibox),nloctab,
+     2                    grad(1,1,1,merge(ibox,1,ifpgh.ge.2)),hess(1,1,1,merge(ibox,1,ifpgh.ge.3)),nloctab,
      3                    tab_loc(1,1,-nloctab,ilev),
      4                    tabx_loc(1,1,-nloctab,ilev),
      5                    tabxx_loc(1,1,-nloctab,ilev),
@@ -1204,7 +1356,7 @@ c                call prinf('ixyz=*',ixyz,ndim)
                 moiwork(6)=moiwork(6)+1_8
                 call gnd_tens_prod_to_pghloc(ndim,nd,norder,
      1              fvals(1,1,jbox),ifpgh,pot(1,1,ibox),
-     2              grad(1,1,1,ibox),hess(1,1,1,ibox),nloctab,
+     2              grad(1,1,1,merge(ibox,1,ifpgh.ge.2)),hess(1,1,1,merge(ibox,1,ifpgh.ge.3)),nloctab,
      3              tab_loc(1,1,-nloctab,ilev),
      4              tabx_loc(1,1,-nloctab,ilev),
      5              tabxx_loc(1,1,-nloctab,ilev),
@@ -1251,7 +1403,8 @@ c     evaluate potential
       if (iffast.eq.0) goto 3200 
 c     use spectral differentiation to evaluate gradient and hessian
       if (ifpgh.eq.2) then
-         allocate(fcoefs(nd,npbox,nboxes))
+         allocate(fcoefs(nd,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          call treedata_trans_nd(ndim,nd,itype,nlevels,itree,
      1       iptr,boxsize,norder,pot,fcoefs,umat_nd)
          call treedata_evalg_nd(ndim,nd,ipoly,nlevels,itree,iptr,
@@ -1259,7 +1412,8 @@ c     use spectral differentiation to evaluate gradient and hessian
       endif
       
       if (ifpgh.eq.3) then
-         allocate(fcoefs(nd,npbox,nboxes))
+         allocate(fcoefs(nd,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          call treedata_trans_nd(ndim,nd,itype,nlevels,itree,
      1       iptr,boxsize,norder,pot,fcoefs,umat_nd)
          call treedata_evalgh_nd(ndim,nd,ipoly,nlevels,itree,iptr,
@@ -1272,8 +1426,10 @@ c     use spectral differentiation to evaluate gradient and hessian
 c     slow version of asymptotics
 c     also use asymptotic expansion to evaluate gradient and hessian
       if (ifpgh.eq.2) then
-         allocate(fcoefs(nd,npbox,nboxes))
-         allocate(gvals(nd,ndim,npbox,nboxes))
+         allocate(fcoefs(nd,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(gvals(nd,ndim,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
 
          call treedata_trans_nd(ndim,nd,itype,nlevels,itree,
      1       iptr,boxsize,norder,fvals,fcoefs,umat_nd)
@@ -1285,9 +1441,12 @@ c     also use asymptotic expansion to evaluate gradient and hessian
       endif
       
       if (ifpgh.eq.3) then
-         allocate(fcoefs(nd,npbox,nboxes))
-         allocate(gvals(nd,ndim,npbox,nboxes))
-         allocate(hvals(nd,nhess,npbox,nboxes))
+         allocate(fcoefs(nd,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(gvals(nd,ndim,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+         allocate(hvals(nd,nhess,npbox,nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
          
          call treedata_trans_nd(ndim,nd,itype,nlevels,itree,
      1       iptr,boxsize,norder,fvals,fcoefs,umat_nd)
@@ -1328,14 +1487,22 @@ C$    time1=omp_get_wtime()
       mc=2**ndim
       call get_child_box_sign(ndim,isgn)
 
-      allocate(ifrefine(nboxes))
-      allocate(irefinelev(nboxes))
-      allocate(imaxrefinelev(nboxes))
+      if (.not.allocated(ifrefine)) then
+         allocate(ifrefine(nboxes),irefinelev(nboxes),
+     1       imaxrefinelev(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(ifrefine).lt.nboxes) then
+         deallocate(ifrefine,irefinelev,imaxrefinelev)
+         allocate(ifrefine(nboxes),irefinelev(nboxes),
+     1       imaxrefinelev(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
 
       iptype=2
       eta=1.0d0
 
-      allocate(rmask(npbox))
+      allocate(rmask(npbox),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       call tens_prod_get_rmask(ndim,iptype,norder,npbox,
      1    rmask,rsum)
       
@@ -1343,36 +1510,37 @@ C$    time1=omp_get_wtime()
       if(iptype.eq.1) rsc = (1.0d0/boxsize(0)**ndim)
       if(iptype.eq.0) rsc = 1.0d0
 
-      do ibox=2,itree(2*nlevels+2)
-         if (itarget(ibox).eq.0.and.itree(iptr(4)+ibox-1).eq.0) then
-            call moi_image_leaf(ibox,norder,itree,iptr,centers,
-     1          pot,coefsp,0,ier_moi)
-            if (ier_moi.ne.0) then
-               ifnewtree=-3
-               return
+      if (ifmoisym.eq.1) then
+         call moi_sync_quad_leaves(nd,norder,nlevels,itree,iptr,
+     1       itarget,pot,coefsp,0)
+      else
+         do ibox=2,itree(2*nlevels+2)
+            if (itarget(ibox).eq.0.and.itree(iptr(4)+ibox-1).eq.0) then
+               call moi_image_leaf(nd,ibox,norder,itree,iptr,centers,
+     1             pot,coefsp,0,ier_moi,image_src)
+               if (ier_moi.ne.0) then
+                  ifnewtree=-3
+                  return
+               endif
             endif
-         endif
-      enddo
+         enddo
+      endif
 
-c     compute the L_{iptype} norm of the pot by going throught each leaf box
-      call treedata_lpnorm(ndim,iptype,ipoly,nd,nlevels,itree,
-     1    iptr,boxsize,norder,npbox,pot,rnorm,nleaf)
-      if(ifprint.ge.1) call prin2('lp norm of the potential=*',rnorm,1)
-      
-      rsc = rsc*rnorm
-c     scaled desired precision for error
-      reps = eps*rsc
+c     The common tree is driven by the largest per-channel ratio.
+      call moi_channel_norms(ndim,ipoly,nd,nlevels,itree,
+     1    iptr,boxsize,norder,npbox,pot,channel_norm)
+      channel_tol=eps*(rsc*channel_norm)
+      reps=1d0
       call get_environment_variable('MOI_DECISIONS',logdec)
       audit=0d0
-      audit(1)=rnorm
-      audit(2)=reps
+      audit(1)=maxval(channel_norm)
       
       nboxes0 = itree(2*nlevels+2)
       if(ifprint.ge.1) call prinf('before refinement, nboxes0=*',
      1    nboxes0,1)
 
 
-      do ibox=1,nboxes
+      do ibox=1,nboxes0
          ifrefine(ibox)=0
          irefinelev(ibox)=0
          imaxrefinelev(ibox)=0
@@ -1389,61 +1557,110 @@ c     convert potential to its polynomial expansion coefficients
             endif
          enddo
       enddo
-      do ibox=2,itree(2*nlevels+2)
-         if (itarget(ibox).eq.0.and.itree(iptr(4)+ibox-1).eq.0) then
-            call moi_image_leaf(ibox,norder,itree,iptr,centers,
-     1          pot,coefsp,1,ier_moi)
-            if (ier_moi.ne.0) then
-               ifnewtree=-3
-               return
-            endif
-         endif
-      enddo
-
-c     no need to check leaf boxes at the finest level, hence nlevels-1
-      do ilev = 0,nlevels-1
-         sc = boxsize(ilev)/2
-         rscale=sc**eta
-C$OMP PARALLEL DO DEFAULT(SHARED)
-C$OMP$PRIVATE(ibox,erra)
-C$OMP$SCHEDULE(DYNAMIC)  
-         do ibox = itree(2*ilev+1),itree(2*ilev+2)
-            if (itree(iptr(4)+ibox-1).eq.0) then
-c              call fun_err on each leaf box
-               call fun_err(nd,npbox,coefsp(1,1,ibox),
-     1            rmask,iptype,rscale,erra)
-               erra = erra/rsum
-               if(logdec.eq.'1')write(*,*) 'DEC ',
-     1             itree(iptr(2)+ibox-1),centers(:,ibox),erra,reps
-               if(erra.gt.reps) then
-                  ifrefine(ibox)=1
-c                 empirical formula determining the maximum level of refinement
-                  imaxrefinelev(ibox)=
-     1                ceiling(log(erra/(reps))/log(2.0d0)/norder)
-               endif
-            endif
-         enddo
-C$OMP END PARALLEL DO          
-      enddo
-
-      if (.not.ifclamp) then
-         sc = boxsize(nlevels)/2
-         rscale = sc**eta
-         do ibox = itree(2*nlevels+1),itree(2*nlevels+2)
-            if (itree(iptr(4)+ibox-1).eq.0) then
-               call fun_err(nd,npbox,coefsp(1,1,ibox),
-     1            rmask,iptype,rscale,erra)
-               erra = erra/rsum
-               if(logdec.eq.'1')write(*,*) 'DEC ',
-     1             itree(iptr(2)+ibox-1),centers(:,ibox),erra,reps
-               if(erra.gt.reps) then
-                  ifnewtree=-2
+      if (ifmoisym.eq.1) then
+         call moi_sync_quad_leaves(nd,norder,nlevels,itree,iptr,
+     1       itarget,pot,coefsp,1)
+      else
+         do ibox=2,itree(2*nlevels+2)
+            if (itarget(ibox).eq.0.and.itree(iptr(4)+ibox-1).eq.0) then
+               call moi_image_leaf(nd,ibox,norder,itree,iptr,centers,
+     1             pot,coefsp,1,ier_moi,image_src)
+               if (ier_moi.ne.0) then
+                  ifnewtree=-3
                   return
                endif
             endif
          enddo
       endif
 
+c     Extra samples use the same kernel and source tree on a closed
+c     grid, never the potential interpolant being checked. Retain a
+c     relative roundoff floor for each source channel independently.
+      if(probe_active) then
+         allocate(probe(nd,81),probe_tab(max(1,npw),3,0:nlevels),
+     1        stat=ier_alloc)
+         if(ier_alloc.ne.0) then
+            ifnewtree=-2
+            return
+         endif
+         if(nexp.gt.0) then
+            do ilev=max(0,npwlevel),nlevels
+               call mk_pw2pgh_tables(3,npw,ts,(/-1d0,0d0,1d0/),
+     1            delta0,boxsize(ilev),probe_tab(1,1,ilev),
+     2            probe_der,probe_dxx)
+            enddo
+         endif
+         source_peak=0d0
+         do ibox=1,nboxes0
+            if(itree(iptr(4)+ibox-1).ne.0) cycle
+            do i=1,npbox
+               source_peak=max(source_peak,abs(fvals(:,i,ibox)))
+            enddo
+         enddo
+         channel_tol=max(channel_tol,
+     1       (128d0*epsilon(1d0)*pi*delta)*source_peak)
+      endif
+      audit(2)=maxval(channel_tol)
+
+c     Initial MOI boxes are sorted by quadrant within each level.
+c     Decide for physical receivers first, then reuse the decision for
+c     the images. This also applies at the last permitted level.
+      limit_hit=.false.
+      do ilev=0,nlevels
+         rscale=(boxsize(ilev)/2d0)**eta
+         do ibox=itree(2*ilev+1),itree(2*ilev+2)
+            if(itree(iptr(4)+ibox-1).ne.0) cycle
+            if(wall_h.eq.0d0.and.maxval(centers(:,ibox)).gt.1d0) then
+               image_id=moi_physical_leaf(ibox,itree,iptr,centers)
+               if(image_id.lt.1.or.image_id.ge.ibox) then
+                  ifnewtree=-3
+                  return
+               endif
+               ifrefine(ibox)=ifrefine(image_id)
+               imaxrefinelev(ibox)=imaxrefinelev(image_id)
+               cycle
+            endif
+            call moi_tail_ratio(nd,npbox,coefsp(1,1,ibox),
+     1           rmask,rscale,rsum,channel_tol,erra)
+            wall_ratio=0d0
+            if(boxsize(ilev).gt.wall_h) then
+               wall_ratio=moi_wall_ratio(nd,norder,
+     1             coefsp(1,1,ibox),centers(1,ibox),
+     2             boxsize(ilev),channel_tol)
+               erra=max(erra,wall_ratio)
+            endif
+            if(probe_active.and.erra.le.reps) then
+               nprobe=3
+               if(ifpwexp(ibox).eq.0.and.
+     1            boxsize(ilev).ge.32d0*sqrt(delta)) nprobe=9
+               probe(:,1:nprobe*nprobe)=0d0
+               if(ifpwexp(ibox).eq.1) then
+                  call moi_probe_packed(nd,npw,rmlexp(iaddr(2,ibox)),
+     1               probe_tab(1,1,ilev),probe)
+               endif
+               call moi_probe_ratio(nd,norder,ibox,centers,boxsize,
+     1             itree(iptr(2)),nlist1(ibox),list1(1,ibox),delta,
+     2             fvals,umat,coefsp(1,1,ibox),channel_tol,nprobe,
+     3             probe,probe_ratio)
+               erra=max(erra,probe_ratio)
+            endif
+            if(logdec.eq.'1')write(*,*) 'DEC ',
+     1          itree(iptr(2)+ibox-1),centers(:,ibox),erra,reps
+            if(erra.le.reps) cycle
+            if(ilev.eq.nlevels) then
+               if(wall_ratio.gt.reps) wall_missed=.true.
+               limit_hit=.true.
+            else
+               ifrefine(ibox)=1
+               imaxrefinelev(ibox)=
+     1            ceiling(log(erra/reps)/log(2.0d0)/norder)
+            endif
+         enddo
+      enddo
+      if(limit_hit.and..not.ifclamp) then
+         ifnewtree=-2
+         return
+      endif
       nrefine=0
       maxrefinelev=0
       lev_minleaf=nlevels
@@ -1502,11 +1719,6 @@ c     add irefaddr(2,ibox) for openmp refinement!
       if(ifprint.ge.1) call prinf('maxrefinelev=*',maxrefinelev,1)
 
 cccc      call prinf('ifrefine=*',ifrefine,nboxes)
-      do i=1,nboxes
-         if (ifrefine(i).gt.0) then
-cccc            print *, i, imaxrefinelev(i)
-         endif
-      enddo
 
       do i=0,nlevels
          nblock(i)=0
@@ -1546,6 +1758,8 @@ c           nchild of ibox
                   return
                endif
                audit(3)=nnewboxes
+               ifrefine(jbox)=0
+               imaxrefinelev(jbox)=0
 
 c              copy list1,ifpwexp info
                ifpwexp(jbox)=ifpwexp(ibox)
@@ -1578,14 +1792,16 @@ c              jbox's level
                itarget(jbox)=0
                if(maxval(centers(:,jbox)).lt.1d0) itarget(jbox)=1
                if(itarget(jbox).eq.0) then
-                  call moi_image_leaf(jbox,norder,itree,iptr,
-     1                centers,pot,coefsp,1,ier_moi)
+                  call moi_image_leaf(nd,jbox,norder,itree,iptr,
+     1                centers,pot,coefsp,1,ier_moi,image_src)
                   if (ier_moi.ne.0) then
                      ifnewtree=-3
                      return
                   endif
-                  goto 4260
+                  ifrefine(jbox)=ifrefine(image_src)
+                  cycle
                endif
+               pot(1:nd,1:npbox,jbox)=0.0d0
 c              evaluate plane wave expansion
                if (ifpwexp(jbox).eq.1) then
                   call gnd_find_msshift_ind(ndim,centers(1,jbox),
@@ -1601,8 +1817,8 @@ c              evaluate plane wave expansion
                   call gnd_pw2pgh(ndim,nd,norder,npw,
      1                pwchild,tab_pw2pot(1,1,jlev),
      2                tab_pw2der(1,1,jlev),tab_pw2dxx(1,1,jlev),
-     3                ifpgh,pot(1,1,jbox),grad(1,1,1,jbox),
-     4                hess(1,1,1,jbox))
+     3                ifpgh,pot(1,1,jbox),grad(1,1,1,merge(jbox,1,ifpgh.ge.2)),
+     4                hess(1,1,1,merge(jbox,1,ifpgh.ge.3)))
                endif
                audit(5)=audit(5)+nl1
 c              evaluate local interactions
@@ -1616,7 +1832,7 @@ c              w.r.t source and target boxes
                   if (iperiod.eq.1.and.klev.eq.0) then
                      call gnd_pghloc_per0(ndim,nd,norder,
      1                   fvals(1,1,kbox),ifpgh,pot(1,1,jbox),
-     2                   grad(1,1,1,jbox),hess(1,1,1,jbox),nloctab,
+     2                   grad(1,1,1,merge(jbox,1,ifpgh.ge.2)),hess(1,1,1,merge(jbox,1,ifpgh.ge.3)),nloctab,
      3                   tab_loc(1,1,-nloctab,jlev),
      4                   tabx_loc(1,1,-nloctab,jlev),
      5                   tabxx_loc(1,1,-nloctab,jlev),
@@ -1629,7 +1845,7 @@ c              w.r.t source and target boxes
      2                   bs,bs0,mrefinelev,ixyz)
                      call gnd_tens_prod_to_pghloc(ndim,nd,norder,
      1                   fvals(1,1,kbox),ifpgh,pot(1,1,jbox),
-     2                   grad(1,1,1,jbox),hess(1,1,1,jbox),
+     2                   grad(1,1,1,merge(jbox,1,ifpgh.ge.2)),hess(1,1,1,merge(jbox,1,ifpgh.ge.3)),
      3                   nloctab,tab_loc(1,1,-nloctab,jlev),
      4                   tabx_loc(1,1,-nloctab,jlev),
      5                   tabxx_loc(1,1,-nloctab,jlev),
@@ -1639,10 +1855,33 @@ c              w.r.t source and target boxes
                
                call ortho_trans_nd(ndim,nd,0,norder,pot(1,1,jbox),
      1             coefsp(1,1,jbox),umat_nd)
- 4260          call fun_err(nd,npbox,coefsp(1,1,jbox),rmask,
-     1             iptype,rscale,erra)
-               
-               erra = erra/rsum
+               call moi_tail_ratio(nd,npbox,coefsp(1,1,jbox),
+     1             rmask,rscale,rsum,channel_tol,erra)
+               wall_ratio=0d0
+               if (boxsize(jlev).gt.wall_h) then
+                  wall_ratio=moi_wall_ratio(nd,norder,
+     1                coefsp(1,1,jbox),centers(1,jbox),
+     2                boxsize(jlev),channel_tol)
+                  erra=max(erra,wall_ratio)
+               endif
+               probe_ratio=0d0
+               if(probe_active.and.wall_ratio.le.reps.and.
+     1             (erra.le.reps.or.(ifclamp.and.
+     2              erra.le.4d0*2d0**norder*reps))) then
+                  nprobe=3
+                  if(ifpwexp(jbox).eq.0.and.
+     1               boxsize(jlev).ge.32d0*sqrt(delta)) nprobe=9
+                  probe(:,1:nprobe*nprobe)=0d0
+                  if(ifpwexp(jbox).eq.1) then
+                     call g2d_pw2pot(nd,3,npw,pwchild,
+     1                   probe_tab(1,1,jlev),probe)
+                  endif
+                  call moi_probe_ratio(nd,norder,jbox,centers,boxsize,
+     1                itree(iptr(2)),nlist1(jbox),list1(1,jbox),delta,
+     2                fvals,umat,coefsp(1,1,jbox),channel_tol,nprobe,
+     3                probe,probe_ratio)
+                  erra=max(erra,probe_ratio)
+               endif
                if(logdec.eq.'1')write(*,*) 'DEC ',
      1             itree(iptr(2)+jbox-1),centers(:,jbox),erra,reps
 cccc               print *, 'erra=',erra, ibox, jbox
@@ -1654,18 +1893,23 @@ cccc               print *, 'erra=',erra, ibox, jbox
                      if (kdad.le.nboxes0) exit
                      kbox=kdad
                   enddo
-                  if (k.ge.imaxrefinelev(kdad) .and.
-     1                erra.le.4.0d0*(2.0d0**norder)*reps) then
+c                 The predicted depth is only a hint. Relax the tail
+c                 test in explicitly capped runs only, never the wall.
+                  if (ifclamp.and.wall_ratio.le.reps.and.
+     1                probe_ratio.le.reps.and.
+     1                k.ge.imaxrefinelev(kdad).and.
+     2                erra.le.4.0d0*(2.0d0**norder)*reps) then
                      ifrefine(jbox)=0
                   endif
-                  if (ifrefine(jbox).eq.1.and.k.ge.mrefinelev) then
-                     if (.not.ifclamp) then
+                  if (ifrefine(jbox).eq.1.and.
+     1                (k.ge.mrefinelev.or.jlev.ge.nlevels)) then
+                     if (wall_ratio.gt.reps) wall_missed=.true.
+                     if (.not.ifclamp.or.jlev.lt.nlevels) then
                         ifnewtree=-2
                         return
                      endif
                      ifrefine(jbox)=0
                   endif
-                  if (ifclamp.and.jlev.ge.nlevels) ifrefine(jbox)=0
                endif
                if (ifrefine(jbox).eq.1.and.jlev.lt.nlevels
      1             .and.itarget(jbox).ne.0.and.ifpwexp(jbox).eq.1) then
@@ -1701,7 +1945,14 @@ cccc               print *, 'erra=',erra, ibox, jbox
       ilast=nboxes0+nnewboxes
       enddo
 
-      allocate(nboxid(nboxes))
+      if (.not.allocated(nboxid)) then
+         allocate(nboxid(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(nboxid).lt.nboxes) then
+         deallocate(nboxid)
+         allocate(nboxid(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
       ilevstart(0)=0
       call cumsum(nlevels+1,nblock(0),ilevstart(1))
 
@@ -1720,6 +1971,7 @@ c     call tree_reorg
      2    centers,nlevels,itree(iptr(1)),itree(iptr(2)),
      3    itree(iptr(3)),itree(iptr(4)),itree(iptr(5)),
      4    ifpgh,pot,coefsp,grad,hess)
+      if(nnewboxes.lt.0) goto 9900
 
  4600 continue
       nboxes1=itree(2*nlevels+2)
@@ -1750,11 +2002,20 @@ c
       call cpu_time(time1)
 C$    time1=omp_get_wtime()
 
-      allocate(ifdelete(nboxes))
-      call vol_tree_coarsen_moi(nd,ndim,reps,ipoly,norder,npbox,
+      if (.not.allocated(ifdelete)) then
+         allocate(ifdelete(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      elseif (size(ifdelete).lt.nboxes) then
+         deallocate(ifdelete)
+         allocate(ifdelete(nboxes),stat=moi_alloc)
+         if(moi_alloc.ne.0) goto 9900
+      endif
+      call vol_tree_coarsen_moi(nd,ndim,channel_tol,ipoly,norder,
+     3    npbox,
      1    nboxes,nlevels,ltree,itree,iptr,centers,boxsize,
      2    ifpgh,pot,coefsp,grad,hess,
-     3    nblock,nboxid,ndelboxes,ifdelete)
+     3    nblock,nboxid,ndelboxes,ifdelete,wall_h)
+      if(ndelboxes.lt.0) goto 9900
       if(ifprint .ge. 1) call prinf('ndelboxes=*', ndelboxes,1)
       if(ifprint .ge. 1) call prinf('nblock=*', nblock,nlevels+1)
       audit(4)=ndelboxes
@@ -1764,6 +2025,7 @@ C$    time1=omp_get_wtime()
      2       centers,nlevels,itree(iptr(1)),itree(iptr(2)),
      3       itree(iptr(3)),itree(iptr(4)),itree(iptr(5)),
      4       ifpgh,pot,coefsp,grad,hess)
+         if(ndelboxes.lt.0) goto 9900
       endif
       call cpu_time(time2)
 C$    time2=omp_get_wtime()  
@@ -1827,8 +2089,8 @@ cccc      call prinf('laddr=*', itree(iptr(1)),2*(nlevels+1))
  5000 continue
 c     Coarsening and balancing move physical as well as image boxes.
       if(ifnewtree.eq.1)then
-        itarget=0
         do ibox=1,itree(2*nlevels+2)
+          itarget(ibox)=0
           if(ibox.eq.1.or.maxval(centers(:,ibox)).lt.1d0)
      1       itarget(ibox)=1
         enddo
@@ -1846,10 +2108,12 @@ c     compute expansion coefficients for potential, gradient, and hessian
 
       if (iffast.eq.0) then
          if (ifpghtarg.gt.1) then
-            allocate(coefsg(nd,ndim,npbox,nboxes))
+            allocate(coefsg(nd,ndim,npbox,nboxes),stat=moi_alloc)
+            if(moi_alloc.ne.0) goto 9900
          endif
          if (ifpghtarg.eq.3) then
-            allocate(coefsh(nd,nhess,npbox,nboxes))
+            allocate(coefsh(nd,nhess,npbox,nboxes),stat=moi_alloc)
+            if(moi_alloc.ne.0) goto 9900
          endif
       endif
 
@@ -1931,6 +2195,15 @@ C$    time2=omp_get_wtime()
       endif
       
       return
+ 9900 ifnewtree=-2
+c     A failed grouped ALLOCATE may leave only part of a saved
+c     group allocated. Discard both groups before a later retry.
+      if(allocated(list1)) deallocate(list1)
+      if(allocated(nlist1)) deallocate(nlist1)
+      if(allocated(ifrefine)) deallocate(ifrefine)
+      if(allocated(irefinelev)) deallocate(irefinelev)
+      if(allocated(imaxrefinelev)) deallocate(imaxrefinelev)
+      return
       end
 c
 c
@@ -1938,10 +2211,158 @@ c
 c
 c
 c------------------------------------------------------------------    
-      subroutine moi_image_leaf(e,n,it,ip,c,p,cf,do_cf,ier)
+      subroutine moi_check_source_sym(nd,ndim,n,npbox,ipoly,iper0,
+     1    bs0,nlevels,nexp,itree,iptr,centers,ifpwexp,fvals,ifmoisym)
       implicit none
-      integer e,n,it(*),ip(8),lev,curr,ch,j,do_cf,ier
-      real*8 c(2,*),p(n,n,*),cf(n,n,*),x,z
+      integer nd,ndim,n,npbox,ipoly,iper0,nlevels,nexp,itree(*)
+      integer iptr(8),ifpwexp(*),ifmoisym
+      real *8 bs0,centers(ndim,*),fvals(nd,n,n,*)
+      integer ilev,ifst,ilst,nblev,nqlev,nqnext,m,b0,b1,b2,b3
+      integer nch0,c,cp,ix,iz,ind
+      ifmoisym = 0
+      if (ndim.ne.2 .or. ipoly.ne.1 .or. iper0.ne.1) return
+      if (abs(bs0-2.0d0).gt.1.0d-14 .or. nlevels.lt.1) return
+      if (itree(1).ne.1 .or. itree(2).ne.1) return
+      if (itree(iptr(4)).ne.4) return
+      do ilev = 1,nlevels
+         ifst = itree(2*ilev+1)
+         ilst = itree(2*ilev+2)
+         nblev = ilst - ifst + 1
+         if (nblev.le.0) cycle
+         if (mod(nblev,4).ne.0) return
+         nqlev = nblev/4
+         nqnext = 0
+         if (ilev.lt.nlevels) then
+            nqnext = max(0,itree(2*(ilev+1)+2)-itree(2*(ilev+1)+1)+1)/4
+         endif
+         do m = 0,nqlev-1
+            b0 = ifst + m
+            b1 = b0 + nqlev
+            b2 = b0 + 2*nqlev
+            b3 = b0 + 3*nqlev
+            nch0 = itree(iptr(4)+b0-1)
+            if (itree(iptr(4)+b1-1).ne.nch0 .or.
+     1          itree(iptr(4)+b2-1).ne.nch0 .or.
+     2          itree(iptr(4)+b3-1).ne.nch0) return
+            if (ifpwexp(b1).ne.ifpwexp(b0) .or.
+     1          ifpwexp(b2).ne.ifpwexp(b0) .or.
+     2          ifpwexp(b3).ne.ifpwexp(b0)) return
+            if (abs(centers(1,b1)-(centers(1,b0)+1.0d0)).gt.1.0d-14 .or.
+     1          abs(centers(2,b1)-centers(2,b0)).gt.1.0d-14 .or.
+     2          abs(centers(1,b2)-centers(1,b0)).gt.1.0d-14 .or.
+     3          abs(centers(2,b2)-(2.0d0-centers(2,b0))).gt.1.0d-14 .or.
+     4          abs(centers(1,b3)-(centers(1,b0)+1.0d0)).gt.1.0d-14 .or.
+     5          abs(centers(2,b3)-(2.0d0-centers(2,b0))).gt.1.0d-14)
+     6          return
+            if (nch0.eq.4) then
+               do c = 1,4
+                  cp = ieor(c-1,2)+1
+                  if (itree(iptr(5)+4*(b1-1)+c-1).ne.
+     1                itree(iptr(5)+4*(b0-1)+c-1)+nqnext) return
+                  if (itree(iptr(5)+4*(b2-1)+c-1).ne.
+     1                itree(iptr(5)+4*(b0-1)+cp-1)+2*nqnext) return
+                  if (itree(iptr(5)+4*(b3-1)+c-1).ne.
+     1                itree(iptr(5)+4*(b0-1)+cp-1)+3*nqnext) return
+               enddo
+            elseif (nexp.gt.0 .and. ifpwexp(b0).eq.1) then
+               do iz = 1,n
+                  do ix = 1,n
+                     do ind = 1,nd
+                        if (fvals(ind,ix,iz,b1).ne.
+     1                      fvals(ind,ix,iz,b0)) return
+                        if (fvals(ind,ix,iz,b2).ne.
+     1                      -fvals(ind,ix,n+1-iz,b0)) return
+                        if (fvals(ind,ix,iz,b3).ne.
+     1                      -fvals(ind,ix,n+1-iz,b0)) return
+                     enddo
+                  enddo
+               enddo
+            endif
+         enddo
+      enddo
+      ifmoisym = 1
+      return
+      end
+
+      subroutine moi_sync_quad_pw(nd,npw,p0,p1,p2,p3)
+      implicit none
+      integer nd,npw,npw2h,ind,k1,k2
+      complex *16 p0(npw,(npw+1)/2,nd),p1(npw,(npw+1)/2,nd)
+      complex *16 p2(npw,(npw+1)/2,nd),p3(npw,(npw+1)/2,nd)
+      complex *16 zval
+      npw2h = (npw+1)/2
+      do ind = 1,nd
+         do k2 = 1,npw2h
+            do k1 = 1,npw
+               p1(k1,k2,ind) = p0(k1,k2,ind)
+               zval = -dconjg(p0(npw+1-k1,k2,ind))
+               p2(k1,k2,ind) = zval
+               p3(k1,k2,ind) = zval
+            enddo
+         enddo
+      enddo
+      return
+      end
+
+      subroutine moi_sync_quad_leaves(nd,n,nlevels,it,ip,itarget,p,cf,
+     1    do_cf)
+      implicit none
+      integer nd,n,nlevels,it(*),ip(8),itarget(*),do_cf
+      real *8 p(nd,n,n,*),cf(nd,n,n,*)
+      integer ilev,ifst,ilst,nblev,nqlev,m,b0,b1,b2,b3,j
+      do ilev = 1,nlevels
+         ifst = it(2*ilev+1)
+         ilst = it(2*ilev+2)
+         nblev = ilst - ifst + 1
+         if (nblev.le.0) cycle
+         nqlev = nblev/4
+         do m = 0,nqlev-1
+            b0 = ifst + m
+            if (it(ip(4)+b0-1).ne.0) cycle
+            b1 = b0 + nqlev
+            b2 = b0 + 2*nqlev
+            b3 = b0 + 3*nqlev
+            if (itarget(b1).eq.0) then
+               p(:,:,:,b1) = p(:,:,:,b0)
+               if (do_cf.ne.0) cf(:,:,:,b1) = cf(:,:,:,b0)
+            endif
+            if (itarget(b2).eq.0) then
+               do j = 1,n
+                  p(:,:,j,b2) = -p(:,:,n+1-j,b0)
+               enddo
+               if (do_cf.ne.0) then
+                  do j = 1,n
+                     if (mod(j,2).eq.1) then
+                        cf(:,:,j,b2) = -cf(:,:,j,b0)
+                     else
+                        cf(:,:,j,b2) = cf(:,:,j,b0)
+                     endif
+                  enddo
+               endif
+            endif
+            if (itarget(b3).eq.0) then
+               do j = 1,n
+                  p(:,:,j,b3) = -p(:,:,n+1-j,b0)
+               enddo
+               if (do_cf.ne.0) then
+                  do j = 1,n
+                     if (mod(j,2).eq.1) then
+                        cf(:,:,j,b3) = -cf(:,:,j,b0)
+                     else
+                        cf(:,:,j,b3) = cf(:,:,j,b0)
+                     endif
+                  enddo
+               endif
+            endif
+         enddo
+      enddo
+      return
+      end
+
+      subroutine moi_image_leaf(nd,e,n,it,ip,c,p,cf,do_cf,ier,curr)
+      implicit none
+      integer nd,e,n,it(*),ip(8),lev,curr,ch,j,do_cf,ier
+      real*8 c(2,*),p(nd,n,n,*),cf(nd,n,n,*),x,z
       ier=0
       x=mod(c(1,e),1d0)
       z=min(c(2,e),2d0-c(2,e))
@@ -1962,32 +2383,36 @@ c------------------------------------------------------------------
       endif
       if(c(2,e).gt.1d0)then
          do j=1,n
-            p(:,j,e)=-p(:,n+1-j,curr)
+            p(:,:,j,e)=-p(:,:,n+1-j,curr)
          enddo
          if(do_cf.ne.0)then
             do j=1,n
                if(mod(j,2).eq.1)then
-                  cf(:,j,e)=-cf(:,j,curr)
+                  cf(:,:,j,e)=-cf(:,:,j,curr)
                else
-                  cf(:,j,e)=cf(:,j,curr)
+                  cf(:,:,j,e)=cf(:,:,j,curr)
                endif
             enddo
          endif
       else
-         p(:,:,e)=p(:,:,curr)
-         if(do_cf.ne.0) cf(:,:,e)=cf(:,:,curr)
+         p(:,:,:,e)=p(:,:,:,curr)
+         if(do_cf.ne.0) cf(:,:,:,e)=cf(:,:,:,curr)
       endif
       end
 
-      subroutine vol_tree_coarsen_moi(nd,ndim,reps,ipoly,norder,npbox,
+      subroutine vol_tree_coarsen_moi(nd,ndim,channel_tol,ipoly,
+     3    norder,npbox,
      1    nboxes,nlevels,ltree,itree,iptr,centers,boxsize,
      2    ifpgh,fvals,fcoefs,grad,hess,
-     3    nblock,nboxid,ndelboxes,ifdelete)
+     3    nblock,nboxid,ndelboxes,ifdelete,wall_h)
       implicit real *8 (a-h,o-z)
-      real *8 reps
+      integer moi_alloc
+      real *8 reps,channel_tol(nd),wall_h,moi_wall_ratio
+      real *8, allocatable :: p2c(:,:,:,:),score(:)
+      integer, allocatable :: merged(:,:)
       integer nboxes,nlevels,iptr(8),ltree,itree(ltree),norder,npbox
       integer nblock(0:nlevels),nboxid(nboxes),ifdelete(nboxes)
-      integer iphase,ier_moi
+      integer iphase,ier_moi,image_src
       character*1 logdec
       real *8 fvals(nd,npbox,nboxes),fcoefs(nd,npbox,nboxes)
       real *8 grad(nd,ndim,npbox,*),hess(nd,ndim*(ndim+1)/2,npbox,*)
@@ -2000,10 +2425,21 @@ c------------------------------------------------------------------
       mc=2**ndim
       n2=norder/2
       call get_child_box_sign(ndim,isgn)
-      allocate(polyv(norder,n2,ndim,mc))
+      allocate(polyv(norder,n2,ndim,mc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
       call get_c2p_interp_matrices(ndim,ipoly,norder,isgn,polyv)
       call get_val2coefs_matrices(ndim,ipoly,norder,umat_nd)
-      do i=1,nboxes
+      allocate(p2c(norder,norder,ndim,mc),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      call get_p2c_interp_matrices(ndim,ipoly,norder,isgn,p2c)
+c     The last permitted levels may be empty. Keep the root in range.
+      nactive=min(nboxes,max(1,maxval(itree(2:2*nlevels+2:2))))
+      allocate(merged(mc,nactive),score(nactive),stat=moi_alloc)
+      if(moi_alloc.ne.0) goto 9900
+      merged=0
+      score=-1d0
+      reps=1d0
+      do i=1,nactive
          ifdelete(i)=0
       enddo
       do i=0,nlevels
@@ -2031,8 +2467,15 @@ c------------------------------------------------------------------
               if (nleafkids.eq.mc) then
                 ier_moi = 1
                 if (iphase.eq.2) then
-                  call moi_image_leaf(ibox,norder,itree,iptr,
-     1                centers,fvals,fcoefs,1,ier_moi)
+                  call moi_image_leaf(nd,ibox,norder,itree,iptr,
+     1                centers,fvals,fcoefs,1,ier_moi,image_src)
+c                 Image data are exact signed permutations, including
+c                 descendants. Reuse the physical decision to prevent
+c                 symmetry-breaking differences due to roundoff.
+                  if(ier_moi.eq.0) then
+                    erra=score(image_src)
+                    if(erra.lt.0d0) ier_moi=1
+                  endif
                 endif
                 if (iphase.eq.1 .or. ier_moi.ne.0) then
                   do j=1,mc
@@ -2044,15 +2487,26 @@ c------------------------------------------------------------------
                   enddo
                   call ortho_trans_nd(ndim,nd,itype,norder,
      1                fvals(1,1,ibox),fcoefs(1,1,ibox),umat_nd)
+                  call moi_tail_ratio(nd,npbox,fcoefs(1,1,ibox),
+     1                rmask,rscale,rsum,channel_tol,erra)
+                  if (boxsize(ilev).gt.wall_h) then
+                     erra=max(erra,moi_wall_ratio(nd,norder,
+     1                   fcoefs(1,1,ibox),centers(1,ibox),
+     2                   boxsize(ilev),channel_tol))
+                  endif
+                  if(erra.le.reps) then
+                    call moi_merge_error(nd,ndim,norder,npbox,mc,
+     1                 itree(iptr(5)+mc*(ibox-1)),fcoefs(1,1,ibox),
+     2                 fvals,merged,p2c,umat_nd,channel_tol,erra)
+                  endif
+                  score(ibox)=erra
                 endif
-                call fun_err(nd,npbox,fcoefs(1,1,ibox),rmask,
-     1              iptype,rscale,erra)
-                erra = erra/rsum
                 if(logdec.eq.'1')write(*,*) 'COARSE ',
      1              itree(iptr(2)+ibox-1),centers(:,ibox),erra,reps
                 if(erra.le.reps) then
                   do j=1,mc
                     jbox=itree(iptr(5)+mc*(ibox-1)+j-1)
+                    merged(j,ibox)=jbox
                     ndelboxes=ndelboxes+1
                     nboxid(ndelboxes)=jbox
                     nblock(ilev+1)=nblock(ilev+1)+1
@@ -2073,6 +2527,8 @@ c------------------------------------------------------------------
           enddo
         enddo
       enddo
+      return
+ 9900 ndelboxes=-1
       return
       end
 
@@ -2172,11 +2628,6 @@ c          reuse the memory for the local PW expansion below the cutoff level
       enddo
 c     
 c     refined-box local PW expansions are pooled on demand in step 8
-      do jbox=laddr(2,nlevels)+1,nboxes
-         iaddr(1,jbox) = 0
-         iaddr(2,jbox) = 0
-      enddo
-      
       lmptot = istart
 
       return
